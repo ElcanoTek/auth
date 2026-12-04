@@ -966,10 +966,12 @@ elif [[ "$SETUP_CADDY" == "y" ]]; then
   dnf install -y caddy >/dev/null || die "dnf install caddy failed (on RHEL, Caddy comes from EPEL)"
 
   tmp=$(mktemp)
-  if [[ -n "$LE_EMAIL" ]]; then
-    printf '{\n\temail %s\n}\n\n' "$LE_EMAIL" > "$tmp"
-  fi
-  sed "s/auth\.example\.com/$HOSTNAME_ANSWER/" "$APP_DIR/deploy/Caddyfile" >> "$tmp"
+  # The template's global block (HTTP/1.1 + HTTP/2 only) also takes the ACME
+  # contact: Caddy allows one global block, and it must come first.
+  # shellcheck disable=SC1091
+  . "$SRC_DIR/scripts/lib/caddyfile.sh"
+  auth_caddyfile_render "$APP_DIR/deploy/Caddyfile" "$HOSTNAME_ANSWER" "$LE_EMAIL" > "$tmp" ||
+    die "could not render the Caddyfile from $APP_DIR/deploy/Caddyfile"
   if [[ "$USE_LETSENCRYPT" != "y" ]]; then
     sed -i '/^'"${HOSTNAME_ANSWER//./\\.}"' {/a\\ttls internal' "$tmp"
   fi

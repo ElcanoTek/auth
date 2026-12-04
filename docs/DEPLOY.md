@@ -1355,7 +1355,10 @@ Corner cases:
 ### Coexisting with other services
 
 The Caddyfile this bootstrap installs at `/etc/caddy/Caddyfile`
-contains ONLY the `auth.example.com` block. If another service
+contains ONLY the `auth.example.com` block plus a global options block
+(the ACME `email`, and `servers { protocols h1 h2 }` so Caddy does not
+advertise HTTP/3 on UDP 443, which the firewall keeps closed; `auth doctor`
+warns when that line is missing). If another service
 already has a Caddyfile on the same host, two flavors of handling:
 
 **Option A — separate hosts (recommended).** auth and other services
@@ -1363,6 +1366,7 @@ live on different domains/subdomains. Caddy allows multiple top-level
 blocks; concatenate them:
 
 ```caddy
+{ ... }                       # ONE global options block, first in the file
 auth.example.com { ... }      # block from /opt/auth/deploy/Caddyfile
 app.example.com { ... }       # block from the other service's Caddyfile
 ```

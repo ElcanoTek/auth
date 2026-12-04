@@ -535,6 +535,45 @@ check_caddy_config() {
   fi
 }
 
+# Prints the arguments of every `protocols` option inside the Caddyfile's
+# global options block (the first block, a line that is just `{`). Exit 1 when
+# there is no global block or it sets no protocols.
+caddy_global_protocols() {
+  awk '
+    !started {
+      if ($0 ~ /^[[:space:]]*(#|$)/) next
+      t = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
+      if (t != "{") exit
+      started = 1; depth = 1; next
+    }
+    {
+      line = $0; sub(/^[[:space:]]*#.*$/, "", line); sub(/[[:space:]]+#.*$/, "", line)
+      if (line ~ /^[[:space:]]*protocols([[:space:]]|$)/) {
+        sub(/^[[:space:]]*protocols[[:space:]]*/, "", line); print line; found = 1
+      }
+      depth += gsub(/\{/, "{", line) - gsub(/\}/, "}", line)
+      if (depth <= 0) exit
+    }
+    END { exit !found }
+  ' "$1"
+}
+
+# Caddy serves and advertises HTTP/3 (Alt-Svc h3, UDP 443) unless the global
+# options limit it, but bootstrap opens only firewalld's https service (TCP
+# 443): browsers try QUIC, time out and fall back on every fresh visit.
+# Read-only, like the rest of doctor's Caddy checks; the fix is by hand.
+check_caddy_http3() {
+  local protocols
+  if [[ ! -f "$CADDYFILE" || -L "$CADDYFILE" || ! -r "$CADDYFILE" ]]; then
+    return
+  fi
+  if protocols="$(caddy_global_protocols "$CADDYFILE")" && [[ ! "$protocols" =~ (^|[[:space:]])h3([[:space:]]|$) ]]; then
+    add pass caddy-http3 "Caddy serves HTTP/1.1 and HTTP/2 only (UDP 443 stays closed)"
+  else
+    add warn caddy-http3 "Caddy advertises HTTP/3 but the firewall opens only TCP 443; add 'servers { protocols h1 h2 }' to the global options block of $CADDYFILE, then caddy validate and systemctl reload caddy (see deploy/Caddyfile)"
+  fi
+}
+
 probe_sqlite() {
   local db="$1" out
   if ! have sqlite3; then
@@ -957,6 +996,7 @@ check_unit caddy caddy.service optional
 check_health
 check_tls
 check_caddy_config
+check_caddy_http3
 check_disk "${DISK_PATH:-$APP_DIR}"
 check_updates
 check_reboot
