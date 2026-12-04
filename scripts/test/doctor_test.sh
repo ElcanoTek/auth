@@ -551,6 +551,33 @@ assert tls["status"] == "fail" and "expired" in tls["detail"], tls
 assert "expires in" not in tls["detail"]
 PY
 
+echo "== without AUTH_HOSTNAME, the TLS probe uses the site address, not a global option"
+cp "$BIN/openssl" "$TMP/openssl.saved"
+export DOCTOR_OPENSSL_LOG="$TMP/openssl.log"
+cat > "$BIN/openssl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${DOCTOR_OPENSSL_LOG:?}"
+if [[ "$*" == *x509* ]]; then
+  date -u -d '+90 days' '+notAfter=%b %e %H:%M:%S %Y GMT'
+  exit 0
+fi
+exit 0
+EOF
+chmod 755 "$BIN/openssl"
+write_env 127.0.0.1:9000 localhost
+# shellcheck disable=SC1091
+. "$REPO/scripts/lib/caddyfile.sh"
+auth_caddyfile_render "$REPO/deploy/Caddyfile" auth.northwind.test ops@northwind.test > "$TMP/Caddyfile.rendered"
+printf '{\n\temail ops@northwind.test\n}\n\nauth.northwind.test {\n\treverse_proxy 127.0.0.1:9000\n}\n' > "$TMP/Caddyfile.emailonly"
+for f in rendered emailonly; do
+  : > "$DOCTOR_OPENSSL_LOG"
+  AUTH_CADDYFILE="$TMP/Caddyfile.$f" doctor --json > /dev/null || true
+  grep -q -- '-servername auth.northwind.test ' "$DOCTOR_OPENSSL_LOG" ||
+    { echo "Caddyfile.$f: TLS probe did not use the site address:"; cat "$DOCTOR_OPENSSL_LOG"; exit 1; } >&2
+done
+cp "$TMP/openssl.saved" "$BIN/openssl"
+write_env
+
 echo "== a backslash that is not an escape is kept"
 printf 'AUTH_ADDR=127.0.0.1:9000\nAUTH_HOSTNAME=auth.example.com\nAUTH_LOGIN_MODE=password\nAUTH_SIGNING_KEY=%s\nAUTH_MFA_KEY=%s\nAUTH_DATA_DIR="%s\\extra"\n' \
   "$SIGNING" "$MFA" "$DATA" > "$APP/.env.local"

@@ -456,12 +456,19 @@ check_health() {
   fi
 }
 
+# The first site address: only top-level tokens count, so the options inside
+# the global block (`email`, `servers`) or a snippet are never taken for it.
 caddy_hostname() {
   [[ -f "$CADDYFILE" && ! -L "$CADDYFILE" && -r "$CADDYFILE" ]] || return 1
   awk '
     /^[[:space:]]*#/ { next }
     /^[[:space:]]*$/ { next }
     {
+      line = $0; sub(/[[:space:]]+#.*$/, "", line)
+      o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line)
+      top = depth == 0
+      depth += o - c
+      if (!top) next
       name = $1
       sub(/\{$/, "", name)
       sub(/^https:\/\//, "", name)
