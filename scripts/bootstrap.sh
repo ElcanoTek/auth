@@ -257,6 +257,10 @@ require_trusted_checkout "$SRC_DIR"
 . "$SRC_DIR/scripts/lib/layout.sh"
 # shellcheck disable=SC1091
 . "$SRC_DIR/scripts/lib/release.sh"
+# Sourced now, not at the Caddy step: a signed-release install may move the
+# checkout to a release that predates this file before that step runs.
+# shellcheck disable=SC1091
+. "$SRC_DIR/scripts/lib/caddyfile.sh"
 layout_require_trusted "$SRC_DIR"
 # `auth update` pulls and updates from /opt/auth-src; a checkout elsewhere
 # installs fine but the first update would not find it.
@@ -966,10 +970,10 @@ elif [[ "$SETUP_CADDY" == "y" ]]; then
   dnf install -y caddy >/dev/null || die "dnf install caddy failed (on RHEL, Caddy comes from EPEL)"
 
   tmp=$(mktemp)
-  if [[ -n "$LE_EMAIL" ]]; then
-    printf '{\n\temail %s\n}\n\n' "$LE_EMAIL" > "$tmp"
-  fi
-  sed "s/auth\.example\.com/$HOSTNAME_ANSWER/" "$APP_DIR/deploy/Caddyfile" >> "$tmp"
+  # One global block, first (Caddy allows only one): HTTP/1.1 + HTTP/2 only,
+  # plus the ACME contact. auth_caddyfile_render was sourced at the top.
+  auth_caddyfile_render "$APP_DIR/deploy/Caddyfile" "$HOSTNAME_ANSWER" "$LE_EMAIL" > "$tmp" ||
+    die "could not render the Caddyfile from $APP_DIR/deploy/Caddyfile"
   if [[ "$USE_LETSENCRYPT" != "y" ]]; then
     sed -i '/^'"${HOSTNAME_ANSWER//./\\.}"' {/a\\ttls internal' "$tmp"
   fi

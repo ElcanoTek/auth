@@ -163,6 +163,11 @@ export AUTH_SRC_DIR="$SRC"
 export AUTH_ENV_FILE="$APP/.env.local"
 export AUTH_APP_USER="$APP_USER"
 export AUTH_OS_RELEASE="$TMP/os-release"
+# The Caddyfile bootstrap would install, rendered from the real template.
+# shellcheck disable=SC1091
+. "$REPO/scripts/lib/caddyfile.sh"
+auth_caddyfile_render "$REPO/deploy/Caddyfile" auth.example.com ops@example.com > "$TMP/Caddyfile"
+export AUTH_CADDYFILE="$TMP/Caddyfile"
 # The auth CLI exports APP_DIR for root. Keep the doctor overrides in charge.
 unset APP_DIR SRC_DIR APP_USER || true
 
@@ -205,6 +210,7 @@ want = {
     "env-keys": "pass",
     "service": "pass",
     "caddy": "warn",
+    "caddy-http3": "pass",
     "health": "pass",
     "tls": "pass",
     "database": "pass",
@@ -221,6 +227,24 @@ for name, status in want.items():
         raise SystemExit(f"{name}: want {status}, got {got.get(name)!r}\n{doc}")
 PY
 [[ ! -s "$LOG" ]]
+
+echo "== a Caddyfile that still allows HTTP/3 warns, does not fail"
+# Older bootstraps wrote a global block with only the ACME email.
+printf '{\n\temail ops@example.com\n}\n\nauth.example.com {\n\treverse_proxy 127.0.0.1:9000\n}\n' > "$TMP/Caddyfile.old"
+printf '# hand-written\n{\n\tservers {\n\t\tprotocols h1 h2 h3\n\t}\n}\n' > "$TMP/Caddyfile.h3"
+printf 'auth.example.com {\n\treverse_proxy 127.0.0.1:9000\n}\n' > "$TMP/Caddyfile.noglobal"
+for f in old h3 noglobal; do
+  out="$(AUTH_CADDYFILE="$TMP/Caddyfile.$f" doctor --json)"
+  python3 - "$out" "$f" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+c = {c["name"]: c for c in doc["checks"]}.get("caddy-http3")
+assert c and c["status"] == "warn" and "protocols h1 h2" in c["detail"], (sys.argv[2], c)
+assert doc["ok"] is True, doc
+PY
+done
+out="$(AUTH_CADDYFILE="$TMP/missing" doctor --json)"
+[[ "$out" != *caddy-http3* ]]
 
 echo "== cli dispatch"
 cli_out="$(bash "$REPO/deploy/auth-cli" doctor --help)"
@@ -526,6 +550,33 @@ tls = next(c for c in doc["checks"] if c["name"] == "tls")
 assert tls["status"] == "fail" and "expired" in tls["detail"], tls
 assert "expires in" not in tls["detail"]
 PY
+
+echo "== without AUTH_HOSTNAME, the TLS probe uses the site address, not a global option"
+cp "$BIN/openssl" "$TMP/openssl.saved"
+export DOCTOR_OPENSSL_LOG="$TMP/openssl.log"
+cat > "$BIN/openssl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${DOCTOR_OPENSSL_LOG:?}"
+if [[ "$*" == *x509* ]]; then
+  date -u -d '+90 days' '+notAfter=%b %e %H:%M:%S %Y GMT'
+  exit 0
+fi
+exit 0
+EOF
+chmod 755 "$BIN/openssl"
+write_env 127.0.0.1:9000 localhost
+# shellcheck disable=SC1091
+. "$REPO/scripts/lib/caddyfile.sh"
+auth_caddyfile_render "$REPO/deploy/Caddyfile" auth.northwind.test ops@northwind.test > "$TMP/Caddyfile.rendered"
+printf '{\n\temail ops@northwind.test\n}\n\nauth.northwind.test {\n\treverse_proxy 127.0.0.1:9000\n}\n' > "$TMP/Caddyfile.emailonly"
+for f in rendered emailonly; do
+  : > "$DOCTOR_OPENSSL_LOG"
+  AUTH_CADDYFILE="$TMP/Caddyfile.$f" doctor --json > /dev/null || true
+  grep -q -- '-servername auth.northwind.test ' "$DOCTOR_OPENSSL_LOG" ||
+    { echo "Caddyfile.$f: TLS probe did not use the site address:"; cat "$DOCTOR_OPENSSL_LOG"; exit 1; } >&2
+done
+cp "$TMP/openssl.saved" "$BIN/openssl"
+write_env
 
 echo "== a backslash that is not an escape is kept"
 printf 'AUTH_ADDR=127.0.0.1:9000\nAUTH_HOSTNAME=auth.example.com\nAUTH_LOGIN_MODE=password\nAUTH_SIGNING_KEY=%s\nAUTH_MFA_KEY=%s\nAUTH_DATA_DIR="%s\\extra"\n' \

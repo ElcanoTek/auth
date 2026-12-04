@@ -28,6 +28,7 @@ tidy:
 test:
 	GOTOOLCHAIN=auto go test ./...
 	bash scripts/test/auth_cli_test.sh
+	bash scripts/test/caddyfile_test.sh
 	bash scripts/test/doctor_test.sh
 	bash scripts/test/ssh_test.sh
 	bash scripts/test/dnscheck_test.sh

@@ -20,9 +20,17 @@
 #
 # Renewals: Caddy auto-renews ~30 days before expiry. No cron needed.
 
-# {
-#     email ops@example.com    # Let's Encrypt contact (expiry warnings)
-# }
+# Global options (must stay the first block; Caddy allows only one).
+# bootstrap.sh adds `email <ACME contact>` here when you give one.
+# HTTP/1.1 and HTTP/2 only: Caddy otherwise advertises HTTP/3 (Alt-Svc h3)
+# on UDP 443, which bootstrap's firewall (the https service: TCP 443) never
+# opens, so every browser tries QUIC, times out and falls back on each fresh
+# visit. `auth doctor` warns when an installed Caddyfile lacks this.
+{
+	servers {
+		protocols h1 h2
+	}
+}
 
 auth.example.com {
 	reverse_proxy 127.0.0.1:9000 {
