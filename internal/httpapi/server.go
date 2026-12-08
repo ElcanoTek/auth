@@ -2155,8 +2155,8 @@ func (s *Server) decorate(data map[string]any) {
 	data["LoginTagline"] = b.LoginTagline
 }
 
-// BrandName is the name people know the deployment by: the bundle's
-// wordmark when one is configured, AUTH_BRAND_NAME otherwise.
+// BrandName is the wordmark the pages show: the bundle's app_name when one
+// is configured, AUTH_BRAND_NAME otherwise. Emails use AUTH_BRAND_NAME alone.
 func BrandName(cfg *config.Config) string {
 	if cfg.Brand != nil && cfg.Brand.AppName != "" {
 		return cfg.Brand.AppName

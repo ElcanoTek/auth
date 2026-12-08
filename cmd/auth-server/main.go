@@ -202,7 +202,7 @@ func main() {
 	// console and the CLI only queue them.
 	mailerDone := make(chan struct{})
 	if cfg.PasswordLinksEnabled() {
-		mailer := passwordlinks.New(st, sender, cfg.IssuerURL, httpapi.BrandName(cfg))
+		mailer := newPasswordMailer(cfg, st, sender)
 		go func() {
 			defer close(mailerDone)
 			t := time.NewTicker(2 * time.Second)
@@ -261,6 +261,15 @@ func magicAllowlistStartCheck(cfg *config.Config, st *store.Store) error {
 		return fmt.Errorf("read domain allowlist: %w", err)
 	}
 	return cfg.ValidateMagicAllowlist(len(domains) > 0)
+}
+
+// newPasswordMailer names the deployment in invite and reset emails by
+// AUTH_BRAND_NAME, the sentence form every other Auth email uses, not the
+// bundle's app_name: that is the wordmark, which a client may set in caps.
+// A client deployment's sender display name ("Fleet for <name>") is set from
+// the same sentence form, so the subject and the From line agree.
+func newPasswordMailer(cfg *config.Config, st *store.Store, sender email.Sender) *passwordlinks.Mailer {
+	return passwordlinks.New(st, sender, cfg.IssuerURL, cfg.BrandName)
 }
 
 // pickSender wires the email backend by config. Failing to set up
