@@ -130,7 +130,7 @@ checklists.
 
 ## Quickstart
 
-Prerequisite: Go 1.27.4 or a compatible newer toolchain.
+Prerequisite: Go 1.27.5 or a compatible newer toolchain.
 
 ```bash
 # Build both binaries.
