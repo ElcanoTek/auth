@@ -120,6 +120,7 @@ func loginFormRedirect(t *testing.T, resp *http.Response, wantReauth bool) (form
 }
 
 type stepUpIdentity struct {
+	Email    string   `json:"email"`
 	AuthTime int64    `json:"auth_time"`
 	AMR      []string `json:"amr"`
 	IDToken  string   `json:"id_token"`
@@ -230,7 +231,7 @@ func TestAuthorizePromptLoginShowsTheFormDespiteALiveSession(t *testing.T) {
 	// It also names the session the form was demanded of, by a mark that is
 	// neither the cookie nor the stored hash.
 	oldHash := hashSecret(oldCookie)
-	if mark := rq.Get("reauth_not"); mark != sessionMark(oldHash) || !validSessionMark(mark) ||
+	if mark := rq.Get("reauth_not"); mark != store.SessionMark(oldHash) || !validSessionMark(mark) ||
 		strings.Contains(resume.String(), oldCookie) || strings.Contains(resume.String(), oldHash) {
 		t.Fatalf("resume = %q", resume.String())
 	}
@@ -453,6 +454,81 @@ func TestAuthorizePromptLoginWithSecondFactor(t *testing.T) {
 	}
 }
 
+// The forced form keeps the previous session until the new sign-in is
+// complete, and the person signing in need not be the one who was signed in.
+// When their account owes a password change as well as a second factor, the
+// change happens under the login transaction, with no session of its own
+// yet. The change page must then serve that pending login, not the session
+// still in the browser, which would send it to /account and drop the
+// authorization request.
+func TestForcedLoginAsAnotherAccountThatMustChangeItsPassword(t *testing.T) {
+	ts, st, cfg, plain := stepUpFixture(t)
+	ctx := context.Background()
+	if _, err := st.CreatePasswordAccount(ctx, "bob@example.com", mustHash(t, plain), true, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	grantAccess(t, st, "bob@example.com", testOAuthClientID)
+	secret, _ := enrollViaStore(t, ts, st, cfg.MFAKeyring, "bob@example.com")
+
+	b := newBrowser(t, ts)
+	signInAged(t, b, st, cfg, "alice@example.com", 10*time.Minute)
+	aliceCookie := b.cookies[cfg.PasswordCookieName].Value
+	// Alice's session has nothing to do on the change page.
+	if resp, _ := b.get("/change-password"); resp.Header.Get("Location") != "/account" {
+		t.Fatalf("alice at /change-password = %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	resp, _ := b.get(stepUpAuthorize(url.Values{"prompt": {"login"}}))
+	formURL, resume := loginFormRedirect(t, resp, true)
+	resp = submitLogin(t, b, formURL, "bob@example.com", plain)
+	if resp.Header.Get("Location") != "/login/verify" {
+		t.Fatalf("bob's password = %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	resp, _ = b.post("/login/verify", url.Values{"code": {codeFor(t, secret, time.Now())}})
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/change-password" {
+		t.Fatalf("bob's code = %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	// Alice's session is still the browser's; bob has none yet.
+	if b.cookies[cfg.PasswordCookieName].Value != aliceCookie || !b.has("auth_login") {
+		t.Fatal("expected alice's session and bob's pending login side by side")
+	}
+
+	// The page is bob's forced change, and it remembers where he was going.
+	resp, page := b.get("/change-password")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(page, `name="new_password"`) || hiddenInput(page, "return_to") != resume.String() {
+		t.Fatalf("change page with a pending login and another session: %d %q\n%s", resp.StatusCode, resp.Header.Get("Location"), page)
+	}
+	// It checks bob's password, not alice's (they differ once bob changes
+	// his; here a wrong one is refused on the page rather than bounced).
+	if resp, page := b.post("/change-password", url.Values{"current_password": {"wrong"}, "new_password": {"x"}, "confirm_password": {"x"}}); resp.StatusCode != http.StatusOK || !strings.Contains(page, "Current password is incorrect") {
+		t.Fatalf("wrong current password: %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	const replacement = "a brand new passphrase for bob"
+	resp, _ = b.post("/change-password", url.Values{"current_password": {plain}, "new_password": {replacement}, "confirm_password": {replacement}})
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != resume.String() {
+		t.Fatalf("bob's change = %d %q, want the resumed request", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	if b.cookies[cfg.PasswordCookieName].Value == aliceCookie || b.has("auth_login") {
+		t.Fatal("completing bob's login did not replace alice's session")
+	}
+
+	// The request finishes as bob, and alice's account is untouched.
+	resp, _ = b.get(resume.String())
+	got := redeem(t, ts, cfg, callbackCode(t, resp))
+	if !strings.EqualFold(got.Email, "bob@example.com") || strings.Join(got.AMR, " ") != "pwd otp" {
+		t.Fatalf("identity after the forced login = %+v", got)
+	}
+	bob, _ := st.PasswordAccountByEmail(ctx, "bob@example.com")
+	alice, _ := st.PasswordAccountByEmail(ctx, "alice@example.com")
+	if bob.MustChangePassword || alice.MustChangePassword {
+		t.Fatalf("must-change flags: bob=%v alice=%v", bob.MustChangePassword, alice.MustChangePassword)
+	}
+	other := newBrowser(t, ts)
+	if resp, _ := other.login("alice@example.com", plain); resp.Header.Get("Location") != "/account" {
+		t.Fatalf("alice's password was changed: %q", resp.Header.Get("Location"))
+	}
+}
+
 func TestAuthorizeRejectsUnsupportedPromptAndInvalidMaxAge(t *testing.T) {
 	ts, st, cfg, _ := stepUpFixture(t)
 	signedIn := newBrowser(t, ts)
@@ -580,7 +656,7 @@ func TestDiscoveryAdvertisesAuthTimeAndPromptLogin(t *testing.T) {
 
 func TestAuthorizeFreshnessRules(t *testing.T) {
 	const now = int64(1_800_000_000)
-	old, other := sessionMark("old-session"), sessionMark("new-session")
+	old, other := store.SessionMark("old-session"), store.SessionMark("new-session")
 	cases := []struct {
 		name     string
 		f        authorizeFreshness
@@ -612,7 +688,7 @@ func TestAuthorizeFreshnessRules(t *testing.T) {
 			t.Errorf("%s: demandsLogin = %v, want %v", c.name, got, c.want)
 		}
 	}
-	if old == other || !validSessionMark(old) || sessionMark("old-session") != old {
+	if old == other || !validSessionMark(old) || store.SessionMark("old-session") != old {
 		t.Fatalf("session marks: %q %q", old, other)
 	}
 }

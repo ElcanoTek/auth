@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -139,5 +140,35 @@ func TestAuthTimeMigrationBackfillsExistingSessions(t *testing.T) {
 	}
 	if err := s.db.QueryRowContext(ctx, `SELECT auth_time FROM auth_sessions WHERE token_hash = 'rollback-2'`).Scan(&stored); err != nil || stored != t0+50 {
 		t.Fatalf("rotated auth_time = %d (%v), want %d", stored, err, t0+50)
+	}
+}
+
+// A session's Mark names it in public: stable for the session, different for
+// every other, and not the stored hash or any part of it.
+func TestSessionMarkNamesASessionWithoutExposingIt(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	a, _ := s.CreatePasswordAccount(ctx, "alice@example.com", "hash", false, now)
+	const first, second = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0", "1f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+	for _, hash := range []string{first, second} {
+		if err := s.CreateAuthSession(ctx, hash, a.ID, a.PasswordHash, now, now+3600, now+86400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, one, err := s.ValidateAuthSession(ctx, first, now+1, time.Hour, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, again, _ := s.ValidateAuthSession(ctx, first, now+200, time.Hour, time.Minute)
+	_, two, _ := s.ValidateAuthSession(ctx, second, now+1, time.Hour, time.Minute)
+	if one.Mark == "" || one.Mark != again.Mark || one.Mark != SessionMark(first) {
+		t.Fatalf("mark is not stable: %q %q", one.Mark, again.Mark)
+	}
+	if one.Mark == two.Mark {
+		t.Fatalf("two sessions share the mark %q", one.Mark)
+	}
+	if len(one.Mark) != 22 || strings.Contains(first, one.Mark) || strings.Contains(one.Mark, first[:8]) {
+		t.Fatalf("mark = %q", one.Mark)
 	}
 }

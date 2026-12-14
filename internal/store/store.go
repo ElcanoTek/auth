@@ -25,7 +25,9 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2015,7 +2017,10 @@ type AuthSession struct {
 	// against. It is written once, when the session is minted from a
 	// completed sign-in, carried over when a password change rotates the
 	// token, and never moved by a touch.
-	AuthTime          time.Time
+	AuthTime time.Time
+	// Mark is a public name for the session: safe to put in a URL, of no
+	// use as a credential. See SessionMark.
+	Mark              string
 	LastSeenAt        time.Time
 	IdleExpiresAt     time.Time
 	AbsoluteExpiresAt time.Time
@@ -2025,6 +2030,20 @@ type AuthSession struct {
 	MFAVerifiedAt     *time.Time // when the second factor was proven for it
 	SecurityVersion   int64      // the account's security_version it was issued under
 	ReauthAt          *time.Time // last fresh password (+factor) re-verification
+}
+
+// SessionMark is the public name of the session stored under tokenHash: a
+// truncated, domain-separated digest of that stored hash, which is itself a
+// digest of the cookie's random 256-bit token. It says "the same session" or
+// "another one" and nothing else. Nothing accepts it in place of the cookie,
+// and it leads back to neither the cookie nor the stored hash, so it may
+// travel where they never do (the URL an authorization request resumes at).
+//
+// The digest is not protecting a guessable secret, so its speed is not a
+// weakness: the input has the full entropy of the session token.
+func SessionMark(tokenHash string) string {
+	sum := sha256.Sum256([]byte("auth/session-mark/v1\x00" + tokenHash))
+	return base64.RawURLEncoding.EncodeToString(sum[:16])
 }
 
 // CreateAuthSession inserts a session only if verifiedHash is STILL the
@@ -2107,6 +2126,7 @@ func (s *Store) ValidateAuthSession(ctx context.Context, tokenHash string, now i
 	sess.MFAVerifiedAt, sess.ReauthAt = nullTime(mfaAt), nullTime(reauthAt)
 	sess.CreatedAt, sess.LastSeenAt = time.Unix(sessionCreated, 0), time.Unix(lastSeen, 0)
 	sess.AuthTime = time.Unix(authTime, 0)
+	sess.Mark = SessionMark(sess.TokenHash)
 	sess.IdleExpiresAt, sess.AbsoluteExpiresAt = time.Unix(idleExpires, 0), time.Unix(absoluteExpires, 0)
 	if now-lastSeen >= int64(touchInterval.Seconds()) {
 		newIdle := now + int64(idleTTL.Seconds())

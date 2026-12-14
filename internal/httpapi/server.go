@@ -836,14 +836,18 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// An incomplete login whose next step is the forced password change (the
+	// account has, or must get, a factor) comes first, before any session
+	// the browser also holds. A forced re-login (prompt=login, max_age)
+	// keeps the previous session until the new sign-in completes, and that
+	// sign-in may be for a different account: this page must then belong to
+	// the person signing in, not to whoever was signed in before.
+	if tr, account, ok := s.currentLoginTransaction(r); ok && tr.Stage == stagePasswordChange {
+		s.changePasswordUnderTransaction(w, r, tr, account)
+		return
+	}
 	identity := s.currentPasswordSession(r)
 	if identity == nil {
-		// No session, but perhaps an incomplete login whose next step is the
-		// forced password change (the account has, or must get, a factor).
-		if tr, account, ok := s.currentLoginTransaction(r); ok && tr.Stage == stagePasswordChange {
-			s.changePasswordUnderTransaction(w, r, tr, account)
-			return
-		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -1023,7 +1027,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	identity := s.currentPasswordSession(r)
 	// stale: the browser is signed in, but not recently enough for what
 	// this request asks.
-	stale := identity != nil && fresh.demandsLogin(identity.Session.AuthTime.Unix(), now.Unix(), sessionMark(identity.Session.TokenHash))
+	stale := identity != nil && fresh.demandsLogin(identity.Session.AuthTime.Unix(), now.Unix(), identity.Session.Mark)
 	// The session must carry the evidence the account's policy demands
 	// (forced change done, factor enrolled and proven) before it is worth
 	// anything here. level is what remains to be done, if anything.
@@ -1085,7 +1089,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		// the session that must not be the one answering it.
 		notSession := ""
 		if identity != nil {
-			notSession = sessionMark(identity.Session.TokenHash)
+			notSession = identity.Session.Mark
 		}
 		afterLogin = authorizeResumeURI(q, now.Unix(), notSession)
 	}
@@ -1172,7 +1176,7 @@ type authorizeFreshness struct {
 	// after: reauth_after, a Unix time, or 0. Auth's own marker on the URL
 	// a forced sign-in resumes at; see authorizeResumeURI.
 	after int64
-	// notSession: reauth_not, the sessionMark of the session the form was
+	// notSession: reauth_not, the Mark of the session the form was
 	// demanded of, or "" when there was none. Only read with after.
 	notSession string
 }
@@ -1210,7 +1214,7 @@ func (f authorizeFreshness) demandsLogin(authTime, now int64, mark string) bool 
 // ok is false for anything Auth does not implement or cannot read exactly one
 // way: a prompt other than none or login (consent, select_account, or a list
 // such as "login consent"), a max_age or reauth_after that is not a plain
-// non-negative decimal, a reauth_not that is not shaped like a sessionMark,
+// non-negative decimal, a reauth_not that is not shaped like a session Mark,
 // and any of the four sent twice, where two readers could disagree about
 // which copy counts.
 func parseAuthorizeFreshness(q url.Values) (prompt string, f authorizeFreshness, ok bool) {
@@ -1269,16 +1273,7 @@ func decimalParam(raw string, maxDigits int) (int64, bool) {
 	return n, true
 }
 
-// sessionMark names a session on a resumed authorization request without
-// being of any use against it: a truncated digest of the stored token hash,
-// itself a digest of the cookie's 256-bit secret. It is not a credential and
-// nothing accepts it as one; it only answers "is this the same session".
-func sessionMark(tokenHash string) string {
-	sum := sha256.Sum256([]byte("auth/authorize/reauth_not/v1\x00" + tokenHash))
-	return base64.RawURLEncoding.EncodeToString(sum[:16])
-}
-
-// validSessionMark: the 22 base64url characters sessionMark produces.
+// validSessionMark: the 22 base64url characters of a store.AuthSession Mark.
 func validSessionMark(raw string) bool {
 	if len(raw) != 22 {
 		return false
