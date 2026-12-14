@@ -589,8 +589,40 @@ something at Auth first: a forced password change, a required enrollment, or
 a second factor its session has not proven), plus the caller's `state` and
 `iss`. Fleet uses this to try
 SSO automatically on an anonymous visit and fall back to its own login page
-when the answer is no. Other `prompt` values are rejected (400) until they are
-implemented (auth#29 covers `prompt=login`).
+when the answer is no.
+
+### Re-authentication for a sensitive action (`prompt=login`, `max_age`)
+
+An application that wants the password entered again before a destructive or
+financial action adds `prompt=login` to an `/authorize` request, or
+`max_age=<seconds>` to ask only when the sign-in is older than that
+(`max_age=0` always asks). Auth then shows its login form although the
+browser has a live central session, with a notice saying the application
+asked; an account with a second factor proves it again. Signing in replaces
+the session, and the request continues to the application with a code whose
+`id_token` carries the new `auth_time`. The session is left alone until
+then, so someone who closes the form is still signed in, and a link from
+elsewhere cannot use `prompt=login` to sign a person out.
+
+`auth_time` is when the person signed in for the session (the
+`auth_sessions.auth_time` column). It is distinct from `last_seen_at`:
+using a session moves the idle clock, never `auth_time`. A password change
+keeps it, since the session continues. Sessions from before the column
+existed have their creation time, which is when they signed in.
+
+While the form is pending, the request Auth returns to carries a
+`reauth_after` parameter (a Unix time) in place of `prompt=login`: only a
+session signed in at or after it gets a code. It is Auth's own bookkeeping
+and applications never send it.
+
+With `prompt=none`, a sign-in older than `max_age` answers
+`error=login_required`. Any other `prompt` value (`consent`,
+`select_account`, or several at once), a `max_age` that is not a plain
+non-negative whole number, and either parameter sent twice, are refused: the
+browser goes back to the registered callback with `error=invalid_request`,
+the caller's `state` and `iss`. The application must check `auth_time`
+itself before acting ([INTEGRATION.md](INTEGRATION.md)); discovery lists it
+in `claims_supported` and both prompts in `prompt_values_supported`.
 
 ### Signing out (RP-initiated logout)
 

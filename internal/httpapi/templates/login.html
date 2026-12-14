@@ -43,6 +43,7 @@
       <input type="hidden" name="csrf_token" value="{{.CSRF}}">
       {{end}}
       {{if .ReturnTo}}<input type="hidden" name="return_to" value="{{.ReturnTo}}">{{end}}
+      {{if .Reauth}}<input type="hidden" name="reauth" value="1">{{end}}
       <button class="btn btn-primary" type="submit">{{if .PasswordMode}}{{tr "Sign in"}}{{else}}{{tr "Send link"}}{{end}}</button>
     </form>
     {{if .PasswordMode}}<p class="help-link">{{tr "Setting up two-factor sign-in?"}} <a href="/help/authenticator">{{tr "How to use an authenticator app"}}</a></p>

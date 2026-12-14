@@ -1444,10 +1444,10 @@ func createSessionTx(ctx context.Context, tx execer, tokenHash, userID string, s
 		mfaAt = evidence.MFAVerifiedAt
 	}
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO auth_sessions(token_hash, user_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, amr, mfa_verified_at, security_version)
-		SELECT ?, a.id, ?, ?, ?, ?, ?, ?, ?
+		INSERT INTO auth_sessions(token_hash, user_id, created_at, auth_time, last_seen_at, idle_expires_at, absolute_expires_at, amr, mfa_verified_at, security_version)
+		SELECT ?, a.id, ?, ?, ?, ?, ?, ?, ?, ?
 		FROM accounts a WHERE a.id = ? AND a.disabled_at IS NULL AND a.security_version = ?`,
-		tokenHash, createdAt, createdAt, idleExpiresAt, absoluteExpiresAt, strings.Join(evidence.AMR, " "), mfaAt, securityVersion,
+		tokenHash, createdAt, createdAt, createdAt, idleExpiresAt, absoluteExpiresAt, strings.Join(evidence.AMR, " "), mfaAt, securityVersion,
 		userID, securityVersion)
 	if err != nil {
 		return err

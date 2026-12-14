@@ -160,8 +160,8 @@ func TestAuthorizeRequiresCentralLoginAndPreservesRequest(t *testing.T) {
 // prompt=none is the silent check an application makes on an anonymous
 // visit: a live central session yields a code as usual; no session (or a
 // pending forced password change) bounces straight back to the registered
-// callback with an OAuth error and the state, never a login form. Any other
-// prompt value is rejected until it is implemented.
+// callback with an OAuth error and the state, never a login form. A prompt
+// value Auth does not implement is refused as invalid_request.
 func TestAuthorizePromptNoneNeverShowsAForm(t *testing.T) {
 	ts, st, cfg, plain := newPasswordTestServer(t, false)
 	if _, err := st.CreateApplication(t.Context(), testOAuthClientID, "Fleet", testOAuthRedirect, "", hashSecret(testOAuthClientSecret), time.Now().Unix()); err != nil {
@@ -199,8 +199,13 @@ func TestAuthorizePromptNoneNeverShowsAForm(t *testing.T) {
 		t.Fatalf("anonymous prompt=none = %d %q", anon.StatusCode, anon.Header.Get("Location"))
 	}
 
-	if bad := authorize("login"); bad.StatusCode != http.StatusBadRequest {
-		t.Fatalf("prompt=login = %d, want 400 until implemented", bad.StatusCode)
+	// A prompt Auth does not implement goes back to the application as
+	// invalid_request (stepup_test.go covers the rest).
+	bad := authorize("consent")
+	location, _ = url.Parse(bad.Header.Get("Location"))
+	if bad.StatusCode != http.StatusSeeOther || location.Host != registered.Host || location.Query().Get("error") != "invalid_request" ||
+		location.Query().Get("state") != "state-1" || location.Query().Get("code") != "" {
+		t.Fatalf("prompt=consent = %d %q", bad.StatusCode, bad.Header.Get("Location"))
 	}
 
 	_, session, csrf := passwordLogin(t, ts, cfg, "alice@example.com", plain)

@@ -204,6 +204,10 @@ the same shape, and any future service should too:
   exchange.
 - Branding from a client bundle (`AUTH_CLIENT_CONFIG_DIR`).
 - `prompt=none` silent sign-in and RP-initiated `GET /logout?client_id`.
+- Step-up re-authentication: `prompt=login` and `max_age` on `/authorize`
+  show the login form despite a live session, measured against the
+  session's `auth_time` (set at sign-in, never moved by a touch) and
+  reported in the `id_token` ([DEPLOY.md](DEPLOY.md)).
 
 - Authenticator-app (TOTP) two-factor sign-in: voluntary enrollment,
   deployment policy (Optional / Required for administrators / Required for

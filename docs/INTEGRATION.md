@@ -48,6 +48,33 @@ should too.
    interact with Auth) gets `error=interaction_required`, and an account
    without access to your application gets `error=access_denied`.
 
+   **Re-authentication before a sensitive action (step-up).** To make the
+   person enter their password again (and their second factor, if they have
+   one) before something destructive or financial, start a new authorize
+   request with `prompt=login`, or with `max_age=<seconds>` to ask only when
+   their sign-in at Auth is older than that (`max_age=0` is the same as
+   `prompt=login`). Auth shows its login form even though the central
+   session is live, then returns a code as usual. Then **check the
+   `auth_time` claim** of the `id_token` you get back (Unix seconds, when the
+   person signed in at Auth) before you perform the action: for
+   `prompt=login`, that it is no older than the moment you started the
+   request, less a few seconds for clock difference; for `max_age`, that
+   `now - auth_time <= max_age`. This check is the control. `prompt` and
+   `max_age` travel through the browser, where the person, or anything
+   running in their browser, can remove them, so a code coming back does not
+   by itself mean the form was shown; `auth_time` is signed. A helper for
+   this takes the action to guard, starts the flow with `prompt=login` and a
+   fresh `state`, `nonce` and PKCE verifier, remembers the start time with
+   them, and on the callback verifies the `id_token` as in step 3 plus the
+   `auth_time` bound and that `sub` is the person already signed in.
+   `auth_time` does not move while a session is in use, so a person who
+   signed in yesterday and has been active since is still "signed in
+   yesterday". `prompt=none` may be combined with `max_age`: a sign-in older
+   than the bound answers `error=login_required`. Any other `prompt` value
+   (`consent`, `select_account`, a list of several) and a `max_age` that is
+   not a plain non-negative whole number come back as
+   `error=invalid_request`.
+
 3. **Code exchange.** POST the code, `redirect_uri` and `code_verifier` to
    `/token` with `client_secret_basic` (a `client_id` form field is optional
    and, when present, must match the Basic username). The response carries the standard

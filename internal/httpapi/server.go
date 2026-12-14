@@ -47,6 +47,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -207,7 +208,12 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePasswordRoot(w http.ResponseWriter, r *http.Request) {
-	if identity := s.currentPasswordSession(r); identity != nil {
+	// reauth=1 is how /authorize asks for the form although the browser is
+	// signed in (prompt=login, max_age). It only ever shows the form: the
+	// live session is left alone until a new sign-in replaces it, so a link
+	// from elsewhere cannot use it to sign anyone out.
+	reauth := r.URL.Query().Get("reauth") == "1"
+	if identity := s.currentPasswordSession(r); identity != nil && !reauth {
 		dest := s.resolveReturnTo(r.URL.Query().Get("return_to"))
 		switch store.Assess(identity.Account, identity.Session, s.mfaPolicy(r).Mode) {
 		case store.AssuranceMustChangePassword:
@@ -241,14 +247,19 @@ func (s *Server) handlePasswordRoot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, translate(requestLanguage(r), "something went wrong"), http.StatusInternalServerError)
 		return
 	}
+	notice := r.URL.Query().Get("notice")
+	if reauth && notice == "" {
+		notice = "reauth"
+	}
 	if err := s.render(w, "login.html", map[string]any{
 		"Brand":        s.cfg.BrandName,
 		"PasswordMode": true,
 		"ReturnTo":     r.URL.Query().Get("return_to"),
 		"Error":        errorMessage(r.URL.Query().Get("err"), requestLanguage(r)),
-		"Notice":       s.noticeMessage(r.URL.Query().Get("notice"), requestLanguage(r)),
-		"NoticeClass":  noticeClass(r.URL.Query().Get("notice")),
-		"NoticeTitle":  noticeTitle(r.URL.Query().Get("notice")),
+		"Notice":       s.noticeMessage(notice, requestLanguage(r)),
+		"NoticeClass":  noticeClass(notice),
+		"NoticeTitle":  noticeTitle(notice),
+		"Reauth":       reauth,
 		"CSRF":         csrf,
 	}); err != nil {
 		log.Printf("render password login: %v", err)
@@ -553,7 +564,7 @@ func noticeClass(code string) string {
 	switch code {
 	case "signed_out":
 		return "alert--destructive"
-	case "stale_form", "mfa_required":
+	case "stale_form", "mfa_required", "reauth":
 		return "alert--warning"
 	}
 	return "alert--info"
@@ -567,6 +578,8 @@ func noticeTitle(code string) string {
 		return "Expired."
 	case "mfa_required":
 		return "Two-factor sign-in required."
+	case "reauth":
+		return "Sign in again."
 	}
 	return ""
 }
@@ -584,6 +597,8 @@ func (s *Server) noticeMessage(code string, languages ...string) string {
 		return translate(selectedLanguage(languages), "Your account now requires an authenticator app. Sign in again to set it up.")
 	case "password_set":
 		return translate(selectedLanguage(languages), "Your password is set. Sign in with it.")
+	case "reauth":
+		return translate(selectedLanguage(languages), "The app you are using asked for your password again before it continues.")
 	}
 	return ""
 }
@@ -808,6 +823,11 @@ func (s *Server) passwordLoginFailure(w http.ResponseWriter, r *http.Request) {
 	if rt := r.FormValue("return_to"); rt != "" {
 		q.Set("return_to", rt)
 	}
+	// A forced re-login that fails must come back to the form with its
+	// error, not be sent onward by the session that is still live.
+	if r.FormValue("reauth") == "1" {
+		q.Set("reauth", "1")
+	}
 	http.Redirect(w, r, "/?"+q.Encode(), http.StatusSeeOther)
 }
 
@@ -975,16 +995,35 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	// in if it already has a central session, otherwise tell me, never show a
 	// form". Applications use it to auto-start SSO on an anonymous visit and
 	// fall back to their own login page when the answer is no.
-	prompt := q.Get("prompt")
+	//
+	// prompt=login and max_age (same section) are the step-up: the
+	// application wants the password entered again, always or when the
+	// sign-in is older than max_age seconds. See authorizeFreshness.
 	app, err := s.store.ApplicationByID(r.Context(), clientID)
 	if err != nil || app.DisabledAt != nil || redirectURI != app.RedirectURI || !validApplicationRedirect(app.RedirectURI) ||
 		q.Get("response_type") != "code" || !validAuthorizationScope(q.Get("scope")) ||
 		q.Get("code_challenge_method") != "S256" || !validCodeChallenge(challenge) ||
-		!validProtocolValue(state, 512) || !validProtocolValue(nonce, 512) || (prompt != "" && prompt != "none") {
+		!validProtocolValue(state, 512) || !validProtocolValue(nonce, 512) {
 		http.Error(w, translate(requestLanguage(r), "invalid authorization request"), http.StatusBadRequest)
 		return
 	}
+	// From here the client, its redirect URI and the state are known good,
+	// so a request that is wrong in what it asks of the sign-in goes back to
+	// the application as an OAuth error (OIDC Core 3.1.2.6) instead of
+	// stranding the person on an Auth error page. An unsupported prompt
+	// (consent, select_account, a combination) is refused rather than
+	// ignored: silently treating prompt=consent as "no prompt" would tell
+	// the application something happened that did not.
+	prompt, fresh, ok := parseAuthorizeFreshness(q)
+	if !ok {
+		s.redirectAuthorizeError(w, r, redirectURI, state, "invalid_request")
+		return
+	}
+	now := time.Now()
 	identity := s.currentPasswordSession(r)
+	// stale: the browser is signed in, but not recently enough for what
+	// this request asks.
+	stale := identity != nil && fresh.demandsLogin(identity.Session.AuthTime.Unix(), now.Unix())
 	// The session must carry the evidence the account's policy demands
 	// (forced change done, factor enrolled and proven) before it is worth
 	// anything here. level is what remains to be done, if anything.
@@ -1005,6 +1044,12 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		hasAccess = ok
+	}
+	if prompt == "none" && stale {
+		// A silent check cannot show the form, so a sign-in older than
+		// max_age is the same answer as no sign-in (OIDC Core 3.1.2.1).
+		s.redirectAuthorizeError(w, r, redirectURI, state, "login_required")
+		return
 	}
 	if prompt == "none" && identity != nil && level == store.AssuranceOK && !hasAccess {
 		s.redirectAuthorizeError(w, r, redirectURI, state, "access_denied")
@@ -1029,12 +1074,37 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		s.redirectAuthorizeError(w, r, redirectURI, state, code)
 		return
 	}
+	// Where the browser comes back to after a sign-in made for this request.
+	// A request that asks about freshness resumes as one that only that
+	// sign-in answers; see authorizeResumeURI.
+	afterLogin := r.URL.RequestURI()
+	if fresh.asked() {
+		// Times are whole seconds. When the form is demanded of a session
+		// signed in during this very second, the marker is the next one, so
+		// that session can never be the answer to the demand it caused.
+		notBefore := now.Unix()
+		if stale && identity.Session.AuthTime.Unix() >= notBefore {
+			notBefore = identity.Session.AuthTime.Unix() + 1
+		}
+		afterLogin = authorizeResumeURI(q, notBefore)
+	}
 	if identity == nil {
-		http.Redirect(w, r, "/?return_to="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+		http.Redirect(w, r, "/?return_to="+url.QueryEscape(afterLogin), http.StatusSeeOther)
+		return
+	}
+	if stale {
+		// Before anything the session may still owe (a forced password
+		// change, enrollment): signing in again leads through those too.
+		// The session is not ended here. The form replaces it on success;
+		// someone who backs out is still signed in to Auth, and still has
+		// no code for this request.
+		http.Redirect(w, r, "/?reauth=1&return_to="+url.QueryEscape(afterLogin), http.StatusSeeOther)
 		return
 	}
 	switch level {
 	case store.AssuranceMustChangePassword:
+		// No new sign-in on these two detours: the session is recent enough
+		// and continues, so the request comes back exactly as it was sent.
 		http.Redirect(w, r, "/change-password?return_to="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
 	case store.AssuranceEnrollmentRequired:
@@ -1042,7 +1112,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	case store.AssuranceFactorUnverified:
 		s.clearPasswordCookies(w)
-		http.Redirect(w, r, "/?return_to="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+		http.Redirect(w, r, "/?return_to="+url.QueryEscape(afterLogin), http.StatusSeeOther)
 		return
 	}
 	if !hasAccess {
@@ -1063,7 +1133,6 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, translate(requestLanguage(r), "authorization failed"), http.StatusInternalServerError)
 		return
 	}
-	now := time.Now()
 	codeTTL := s.cfg.CodeTTL
 	if codeTTL <= 0 {
 		codeTTL = 60 * time.Second
@@ -1071,7 +1140,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	grant := store.AuthorizationGrant{
 		ClientID: clientID, UserID: identity.Account.ID, SessionTokenHash: identity.Session.TokenHash,
 		RedirectURI: redirectURI, Nonce: nonce, CodeChallenge: challenge,
-		AuthTime: identity.Session.CreatedAt.Unix(),
+		AuthTime: identity.Session.AuthTime.Unix(),
 	}
 	if err := s.store.IssueAuthorizationCode(r.Context(), hashSecret(rawCode), grant, now.Unix(), now.Add(codeTTL).Unix()); err != nil {
 		log.Printf("issue authorization code: %v", err)
@@ -1089,6 +1158,123 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	callbackQuery.Set("iss", s.issuerURL())
 	dest.RawQuery = callbackQuery.Encode()
 	http.Redirect(w, r, dest.String(), http.StatusSeeOther)
+}
+
+// authorizeFreshness is what an authorization request asks about how recently
+// the person signed in (OIDC Core 3.1.2.1).
+type authorizeFreshness struct {
+	// promptLogin: prompt=login, show the form whatever the session says.
+	promptLogin bool
+	// maxAge: max_age in seconds, or -1 when the request has none. Zero
+	// means "sign in now", the same as prompt=login.
+	maxAge int64
+	// after: reauth_after, a Unix time, or 0. Auth's own marker on the URL
+	// a forced sign-in resumes at; see authorizeResumeURI.
+	after int64
+}
+
+// asked reports whether the request says anything about freshness.
+func (f authorizeFreshness) asked() bool {
+	return f.promptLogin || f.maxAge >= 0 || f.after > 0
+}
+
+// demandsLogin reports whether a session whose person signed in at authTime
+// is too old for the request, so the form must be shown.
+//
+// A resumed request (after > 0) is answered by exactly one thing: a sign-in
+// at or after the moment the form was demanded. That sign-in satisfies
+// max_age as well, including max_age=0, which nothing could satisfy a second
+// later otherwise; and an older session does not satisfy it even where
+// max_age alone would, so a failed or abandoned forced sign-in cannot be
+// stepped around with the session that was already there.
+func (f authorizeFreshness) demandsLogin(authTime, now int64) bool {
+	switch {
+	case f.promptLogin:
+		return true
+	case f.after > 0:
+		return authTime < f.after
+	case f.maxAge >= 0:
+		return f.maxAge == 0 || now-authTime > f.maxAge
+	}
+	return false
+}
+
+// parseAuthorizeFreshness reads prompt, max_age and reauth_after. ok is false
+// for anything Auth does not implement or cannot read exactly one way: a
+// prompt other than none or login (consent, select_account, or a list such
+// as "login consent"), a max_age or reauth_after that is not a plain
+// non-negative decimal, and any of the three sent twice, where two readers
+// could disagree about which copy counts.
+func parseAuthorizeFreshness(q url.Values) (prompt string, f authorizeFreshness, ok bool) {
+	f.maxAge = -1
+	for _, name := range []string{"prompt", "max_age", "reauth_after"} {
+		if len(q[name]) > 1 {
+			return "", f, false
+		}
+	}
+	prompt = q.Get("prompt")
+	switch prompt {
+	case "", "none":
+	case "login":
+		f.promptLogin = true
+	default:
+		return "", f, false
+	}
+	if q.Has("max_age") {
+		// Nine digits is 31 years: more than any session lives, and far
+		// from overflowing the subtraction it is compared with.
+		n, valid := decimalParam(q.Get("max_age"), 9)
+		if !valid {
+			return "", f, false
+		}
+		f.maxAge = n
+	}
+	if q.Has("reauth_after") {
+		n, valid := decimalParam(q.Get("reauth_after"), 12)
+		if !valid || n == 0 {
+			return "", f, false
+		}
+		f.after = n
+	}
+	return prompt, f, true
+}
+
+// decimalParam parses 1 to maxDigits ASCII digits; no sign, space or
+// exponent, which strconv would otherwise accept in part.
+func decimalParam(raw string, maxDigits int) (int64, bool) {
+	if raw == "" || len(raw) > maxDigits {
+		return 0, false
+	}
+	var n int64
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int64(raw[i]-'0')
+	}
+	return n, true
+}
+
+// authorizeResumeURI is the authorization request to come back to after the
+// sign-in it demanded: the same request with prompt=login taken off and
+// reauth_after set to notBefore, the earliest sign-in time that answers it. Left as it was, prompt=login (or max_age=0) would
+// demand the form again the moment the person returned from it. The marker
+// is what keeps the demand in force meanwhile: only a session signed in at
+// or after it gets a code.
+//
+// The marker travels in the browser, like the rest of the request, so it is
+// no stronger than prompt and max_age themselves: someone who edits their
+// own URL can drop any of them. What an application relies on is the signed
+// auth_time claim, which it must check (docs/INTEGRATION.md).
+func authorizeResumeURI(q url.Values, notBefore int64) string {
+	next := url.Values{}
+	for name, values := range q {
+		if name != "prompt" {
+			next[name] = values
+		}
+	}
+	next.Set("reauth_after", strconv.FormatInt(notBefore, 10))
+	return "/authorize?" + next.Encode()
 }
 
 // redirectAuthorizeError sends the browser back to a validated redirect URI
@@ -1253,7 +1439,8 @@ func (s *Server) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 		"grant_types_supported": []string{"authorization_code"}, "subject_types_supported": []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"EdDSA"}, "token_endpoint_auth_methods_supported": []string{"client_secret_basic"},
 		"code_challenge_methods_supported": []string{"S256"}, "scopes_supported": []string{"openid", "email"},
-		"prompt_values_supported":      []string{"none"},
+		"claims_supported":             []string{"iss", "sub", "aud", "exp", "iat", "nonce", "auth_time", "amr", "acr", "email"},
+		"prompt_values_supported":      []string{"none", "login"},
 		"backchannel_logout_supported": true, "backchannel_logout_session_supported": false,
 	})
 }
