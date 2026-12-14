@@ -25,7 +25,9 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -434,6 +436,22 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx,
 			`ALTER TABLE accounts ADD COLUMN team TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add team column: %w", err)
+		}
+	}
+	// Step-up re-authentication (prompt=login, max_age): a session records
+	// when its person signed in, apart from created_at (the row's age) and
+	// last_seen_at (the touch). Rows that predate the column signed in when
+	// they were created; readers fall back to created_at for a NULL, which
+	// is also what a session inserted by an older binary during a rollback
+	// carries.
+	if !s.hasColumn(ctx, "auth_sessions", "auth_time") {
+		if _, err := s.db.ExecContext(ctx,
+			`ALTER TABLE auth_sessions ADD COLUMN auth_time INTEGER`); err != nil {
+			return fmt.Errorf("add auth_time column: %w", err)
+		}
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE auth_sessions SET auth_time = created_at WHERE auth_time IS NULL`); err != nil {
+			return fmt.Errorf("backfill auth_time: %w", err)
 		}
 	}
 	if _, err := s.db.ExecContext(ctx, createdAtIndexes); err != nil {
@@ -1275,8 +1293,8 @@ func replacePasswordTx(ctx context.Context, tx *sql.Tx, userID, expectedHash, pa
 		// otherwise the caller's view of who is signed in is stale and the
 		// change is refused before anything is written.
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO auth_sessions(token_hash, user_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, amr, mfa_verified_at, security_version, reauth_at)
-			SELECT ?, user_id, created_at, ?, idle_expires_at, absolute_expires_at, amr, mfa_verified_at, security_version, reauth_at
+			INSERT INTO auth_sessions(token_hash, user_id, created_at, auth_time, last_seen_at, idle_expires_at, absolute_expires_at, amr, mfa_verified_at, security_version, reauth_at)
+			SELECT ?, user_id, created_at, COALESCE(auth_time, created_at), ?, idle_expires_at, absolute_expires_at, amr, mfa_verified_at, security_version, reauth_at
 			FROM auth_sessions WHERE token_hash = ? AND user_id = ? AND revoked_at IS NULL AND idle_expires_at > ? AND absolute_expires_at > ?`,
 			rotate.next, now, rotate.old, userID, now, now)
 		if err != nil {
@@ -1991,9 +2009,18 @@ func setApplicationAccessTx(ctx context.Context, tx *sql.Tx, userID string, appl
 // ── opaque central sessions ─────────────────────────────────────────
 
 type AuthSession struct {
-	TokenHash         string
-	UserID            string
-	CreatedAt         time.Time
+	TokenHash string
+	UserID    string
+	CreatedAt time.Time
+	// AuthTime is when the person signed in for this session: the OIDC
+	// auth_time claim, and what prompt=login and max_age are measured
+	// against. It is written once, when the session is minted from a
+	// completed sign-in, carried over when a password change rotates the
+	// token, and never moved by a touch.
+	AuthTime time.Time
+	// Mark is a public name for the session: safe to put in a URL, of no
+	// use as a credential. See SessionMark.
+	Mark              string
 	LastSeenAt        time.Time
 	IdleExpiresAt     time.Time
 	AbsoluteExpiresAt time.Time
@@ -2003,6 +2030,20 @@ type AuthSession struct {
 	MFAVerifiedAt     *time.Time // when the second factor was proven for it
 	SecurityVersion   int64      // the account's security_version it was issued under
 	ReauthAt          *time.Time // last fresh password (+factor) re-verification
+}
+
+// SessionMark is the public name of the session stored under tokenHash: a
+// truncated, domain-separated digest of that stored hash, which is itself a
+// digest of the cookie's random 256-bit token. It says "the same session" or
+// "another one" and nothing else. Nothing accepts it in place of the cookie,
+// and it leads back to neither the cookie nor the stored hash, so it may
+// travel where they never do (the URL an authorization request resumes at).
+//
+// The digest is not protecting a guessable secret, so its speed is not a
+// weakness: the input has the full entropy of the session token.
+func SessionMark(tokenHash string) string {
+	sum := sha256.Sum256([]byte("auth/session-mark/v1\x00" + tokenHash))
+	return base64.RawURLEncoding.EncodeToString(sum[:16])
 }
 
 // CreateAuthSession inserts a session only if verifiedHash is STILL the
@@ -2023,12 +2064,12 @@ func (s *Store) CreateAuthSession(ctx context.Context, tokenHash, userID, verifi
 	// refused (ErrInvalidSession) so the handler falls into the factor
 	// flow rather than minting a session Assess would reject anyway.
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO auth_sessions(token_hash, user_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, amr, security_version)
-		SELECT ?, a.id, ?, ?, ?, ?, 'pwd', a.security_version
+		INSERT INTO auth_sessions(token_hash, user_id, created_at, auth_time, last_seen_at, idle_expires_at, absolute_expires_at, amr, security_version)
+		SELECT ?, a.id, ?, ?, ?, ?, ?, 'pwd', a.security_version
 		FROM accounts a JOIN password_credentials p ON p.user_id = a.id
 		WHERE a.id = ? AND a.disabled_at IS NULL AND p.password_hash = ?
 		  AND NOT `+activeFactorExistsExpr,
-		tokenHash, createdAt, createdAt, idleExpiresAt, absoluteExpiresAt, userID, verifiedHash)
+		tokenHash, createdAt, createdAt, createdAt, idleExpiresAt, absoluteExpiresAt, userID, verifiedHash)
 	if err != nil {
 		return err
 	}
@@ -2048,14 +2089,14 @@ func (s *Store) ValidateAuthSession(ctx context.Context, tokenHash string, now i
 	var a Account
 	var disabled, revoked, mfaAt, reauthAt sql.NullInt64
 	var mustChange, isAdmin, mfaRequired int
-	var created, updated, sessionCreated, lastSeen, idleExpires, absoluteExpires int64
+	var created, updated, sessionCreated, authTime, lastSeen, idleExpires, absoluteExpires int64
 	var amr string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT a.id, a.email, a.normalized_email, a.disabled_at,
 		       a.must_change_password, a.is_admin, a.team, a.created_at, a.updated_at,
 		       a.mfa_required, a.security_version,
 		       `+activeFactorKindExpr+`,
-		       s.token_hash, s.created_at, s.last_seen_at, s.idle_expires_at,
+		       s.token_hash, s.created_at, COALESCE(s.auth_time, s.created_at), s.last_seen_at, s.idle_expires_at,
 		       s.absolute_expires_at, s.revoked_at, COALESCE(s.revocation_reason, ''),
 		       s.amr, s.mfa_verified_at, s.security_version, s.reauth_at
 		FROM auth_sessions s
@@ -2064,7 +2105,7 @@ func (s *Store) ValidateAuthSession(ctx context.Context, tokenHash string, now i
 		WHERE s.token_hash = ?`, tokenHash).Scan(
 		&a.ID, &a.Email, &a.NormalizedEmail, &disabled,
 		&mustChange, &isAdmin, &a.Team, &created, &updated, &mfaRequired, &a.SecurityVersion, &a.MFAKind,
-		&sess.TokenHash, &sessionCreated,
+		&sess.TokenHash, &sessionCreated, &authTime,
 		&lastSeen, &idleExpires, &absoluteExpires, &revoked, &sess.RevocationReason,
 		&amr, &mfaAt, &sess.SecurityVersion, &reauthAt)
 	if err != nil {
@@ -2084,6 +2125,8 @@ func (s *Store) ValidateAuthSession(ctx context.Context, tokenHash string, now i
 	sess.AMR = strings.Fields(amr)
 	sess.MFAVerifiedAt, sess.ReauthAt = nullTime(mfaAt), nullTime(reauthAt)
 	sess.CreatedAt, sess.LastSeenAt = time.Unix(sessionCreated, 0), time.Unix(lastSeen, 0)
+	sess.AuthTime = time.Unix(authTime, 0)
+	sess.Mark = SessionMark(sess.TokenHash)
 	sess.IdleExpiresAt, sess.AbsoluteExpiresAt = time.Unix(idleExpires, 0), time.Unix(absoluteExpires, 0)
 	if now-lastSeen >= int64(touchInterval.Seconds()) {
 		newIdle := now + int64(idleTTL.Seconds())

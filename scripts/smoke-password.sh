@@ -148,6 +148,35 @@ replay_status="$(curl -sS -o /dev/null -w '%{http_code}' -u "explorer:$CLIENT_SE
 [[ "$replay_status" == "400" ]] || fail "authorization code replay returned $replay_status"
 pass "4. registered Explorer client completes a one-use PKCE handoff"
 
+# Step-up: the same signed-in browser asks with prompt=login and gets Auth's
+# login form instead of a code; an unsupported prompt goes back to the
+# callback as invalid_request.
+authorize_location() {
+  curl -sS -D - -o /dev/null -b "$JAR" -G \
+    --data-urlencode 'response_type=code' \
+    --data-urlencode 'client_id=explorer' \
+    --data-urlencode "redirect_uri=$CALLBACK" \
+    --data-urlencode 'scope=email' \
+    --data-urlencode 'state=smoke-state' \
+    --data-urlencode 'nonce=smoke-nonce' \
+    --data-urlencode "code_challenge=$challenge" \
+    --data-urlencode 'code_challenge_method=S256' "$@" "$BASE/authorize" |
+    sed -n 's/^[Ll]ocation: //p' | tr -d '\r'
+}
+location="$(authorize_location --data-urlencode 'prompt=login')"
+[[ "$location" == '/?reauth=1&return_to='* && "$location" == *'reauth_after'* && "$location" != *'code='* ]] ||
+  fail "prompt=login did not send a signed-in browser to the login form (got $location)"
+location="$(authorize_location --data-urlencode 'max_age=0')"
+[[ "$location" == '/?reauth=1&return_to='* ]] || fail "max_age=0 did not send a signed-in browser to the login form (got $location)"
+location="$(authorize_location --data-urlencode 'max_age=3600')"
+[[ "$location" == "$CALLBACK"*'code='* ]] || fail "max_age=3600 refused a fresh sign-in (got $location)"
+location="$(authorize_location --data-urlencode 'prompt=consent')"
+[[ "$location" == "$CALLBACK"*'error=invalid_request'* && "$location" != *'code='* ]] ||
+  fail "unsupported prompt was not refused as invalid_request (got $location)"
+printf '%s' "$token_json" | grep -qE '"auth_time":[0-9]{10}' || fail "token response omitted auth_time"
+curl -fsS "$BASE/.well-known/openid-configuration" | grep -q '"auth_time"' || fail "discovery does not list auth_time"
+pass "4b. prompt=login and max_age force the login form; auth_time is reported"
+
 csrf="$(cookie_value auth_csrf)"
 code="$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -c "$JAR" \
   --data-urlencode "csrf_token=$csrf" "$BASE/logout")"
