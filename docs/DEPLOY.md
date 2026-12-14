@@ -610,10 +610,13 @@ using a session moves the idle clock, never `auth_time`. A password change
 keeps it, since the session continues. Sessions from before the column
 existed have their creation time, which is when they signed in.
 
-While the form is pending, the request Auth returns to carries a
-`reauth_after` parameter (a Unix time) in place of `prompt=login`: only a
-session signed in at or after it gets a code. It is Auth's own bookkeeping
-and applications never send it.
+While the form is pending, the request Auth returns to carries two
+parameters of Auth's own in place of `prompt=login`: `reauth_after` (the
+Unix time of the demand) and, when the browser was signed in, `reauth_not`
+(a short digest that names that session without being usable as it). Only a
+different session, signed in at or after that time, gets a code; naming the
+session rather than relying on the time is what lets a sign-in in the same
+second as the original count. Applications never send either.
 
 With `prompt=none`, a sign-in older than `max_age` answers
 `error=login_required`. Any other `prompt` value (`consent`,

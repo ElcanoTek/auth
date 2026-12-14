@@ -227,8 +227,16 @@ func TestAuthorizePromptLoginShowsTheFormDespiteALiveSession(t *testing.T) {
 	if rq.Has("prompt") || after < before || after > time.Now().Unix() {
 		t.Fatalf("resume = %q", resume.String())
 	}
+	// It also names the session the form was demanded of, by a mark that is
+	// neither the cookie nor the stored hash.
+	oldHash := hashSecret(oldCookie)
+	if mark := rq.Get("reauth_not"); mark != sessionMark(oldHash) || !validSessionMark(mark) ||
+		strings.Contains(resume.String(), oldCookie) || strings.Contains(resume.String(), oldHash) {
+		t.Fatalf("resume = %q", resume.String())
+	}
 	want, _ := url.Parse(stepUpAuthorize(url.Values{"ui_locales": {"en"}}))
 	rq.Del("reauth_after")
+	rq.Del("reauth_not")
 	if rq.Encode() != want.Query().Encode() {
 		t.Fatalf("resume changed the request:\n got %s\nwant %s", rq.Encode(), want.Query().Encode())
 	}
@@ -296,7 +304,7 @@ func TestAuthorizePromptLoginAnonymousSignsInOnce(t *testing.T) {
 			b := newBrowser(t, ts)
 			resp, _ := b.get(stepUpAuthorize(extra))
 			formURL, resume := loginFormRedirect(t, resp, false)
-			if resume.Query().Has("prompt") || !resume.Query().Has("reauth_after") {
+			if resume.Query().Has("prompt") || !resume.Query().Has("reauth_after") || resume.Query().Has("reauth_not") {
 				t.Fatalf("resume = %q", resume.String())
 			}
 			resp = submitLogin(t, b, formURL, "alice@example.com", plain)
@@ -422,9 +430,6 @@ func TestAuthorizePromptLoginWithSecondFactor(t *testing.T) {
 	formURL, resume := loginFormRedirect(t, resp, true)
 	r, _ := b.get(resume.String())
 	loginFormRedirect(t, r, true)
-	// Sign-in times are whole seconds; a person takes longer than one to
-	// type a password, and so does this test.
-	time.Sleep(1100 * time.Millisecond)
 	resp = submitLogin(t, b, formURL, "alice@example.com", plain)
 	if resp.Header.Get("Location") != "/login/verify" {
 		t.Fatalf("enrolled forced login = %d %q", resp.StatusCode, resp.Header.Get("Location"))
@@ -480,6 +485,11 @@ func TestAuthorizeRejectsUnsupportedPromptAndInvalidMaxAge(t *testing.T) {
 		"reauth_after word":        {"reauth_after": {"now"}},
 		"reauth_after negative":    {"reauth_after": {"-5"}},
 		"reauth_after twice":       {"reauth_after": {"1", "2"}},
+		"reauth_not empty":         {"reauth_not": {""}},
+		"reauth_not short":         {"reauth_not": {"abc"}},
+		"reauth_not long":          {"reauth_not": {strings.Repeat("a", 23)}},
+		"reauth_not charset":       {"reauth_not": {strings.Repeat("a", 21) + "+"}},
+		"reauth_not twice":         {"reauth_not": {strings.Repeat("a", 22), strings.Repeat("b", 22)}},
 	}
 	for name, extra := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -570,26 +580,104 @@ func TestDiscoveryAdvertisesAuthTimeAndPromptLogin(t *testing.T) {
 
 func TestAuthorizeFreshnessRules(t *testing.T) {
 	const now = int64(1_800_000_000)
+	old, other := sessionMark("old-session"), sessionMark("new-session")
 	cases := []struct {
 		name     string
 		f        authorizeFreshness
 		authTime int64
+		mark     string
 		want     bool
 	}{
-		{"nothing asked", authorizeFreshness{maxAge: -1}, now - 86400, false},
-		{"prompt=login, signed in this second", authorizeFreshness{promptLogin: true, maxAge: -1}, now, true},
-		{"prompt=login beats a satisfied marker", authorizeFreshness{promptLogin: true, maxAge: -1, after: now - 10}, now, true},
-		{"max_age exactly reached", authorizeFreshness{maxAge: 300}, now - 300, false},
-		{"max_age one second past", authorizeFreshness{maxAge: 300}, now - 301, true},
-		{"max_age=0, signed in this second", authorizeFreshness{maxAge: 0}, now, true},
-		{"marker met", authorizeFreshness{maxAge: -1, after: now - 5}, now - 5, false},
-		{"marker not met", authorizeFreshness{maxAge: -1, after: now - 5}, now - 6, true},
-		{"marker met answers max_age=0", authorizeFreshness{maxAge: 0, after: now - 5}, now - 2, false},
-		{"marker not met although max_age would pass", authorizeFreshness{maxAge: 3600, after: now - 5}, now - 60, true},
+		{"nothing asked", authorizeFreshness{maxAge: -1}, now - 86400, old, false},
+		{"prompt=login, signed in this second", authorizeFreshness{promptLogin: true, maxAge: -1}, now, old, true},
+		{"prompt=login beats satisfied markers", authorizeFreshness{promptLogin: true, maxAge: -1, after: now - 10, notSession: old}, now, other, true},
+		{"max_age exactly reached", authorizeFreshness{maxAge: 300}, now - 300, old, false},
+		{"max_age one second past", authorizeFreshness{maxAge: 300}, now - 301, old, true},
+		{"max_age=0, signed in this second", authorizeFreshness{maxAge: 0}, now, old, true},
+		{"marker met", authorizeFreshness{maxAge: -1, after: now - 5}, now - 5, old, false},
+		{"marker not met", authorizeFreshness{maxAge: -1, after: now - 5}, now - 6, old, true},
+		{"marker met answers max_age=0", authorizeFreshness{maxAge: 0, after: now - 5}, now - 2, old, false},
+		{"marker not met although max_age would pass", authorizeFreshness{maxAge: 3600, after: now - 5}, now - 60, old, true},
+		// The same second for the demand, the session it was demanded of and
+		// the one that replaces it: only the mark tells the two apart.
+		{"same second, the session the form was demanded of", authorizeFreshness{maxAge: -1, after: now, notSession: old}, now, old, true},
+		{"same second, its replacement", authorizeFreshness{maxAge: -1, after: now, notSession: old}, now, other, false},
+		{"same second, its replacement, max_age=0", authorizeFreshness{maxAge: 0, after: now, notSession: old}, now, other, false},
+		{"same second, the demanded session, max_age=0", authorizeFreshness{maxAge: 0, after: now, notSession: old}, now, old, true},
+		{"another session, but older than the demand", authorizeFreshness{maxAge: -1, after: now, notSession: old}, now - 1, other, true},
+		{"the mark alone, without a time, decides nothing", authorizeFreshness{maxAge: -1, notSession: old}, now - 86400, old, false},
 	}
 	for _, c := range cases {
-		if got := c.f.demandsLogin(c.authTime, now); got != c.want {
+		if got := c.f.demandsLogin(c.authTime, now, c.mark); got != c.want {
 			t.Errorf("%s: demandsLogin = %v, want %v", c.name, got, c.want)
 		}
+	}
+	if old == other || !validSessionMark(old) || sessionMark("old-session") != old {
+		t.Fatalf("session marks: %q %q", old, other)
+	}
+}
+
+// Sign-in times are whole seconds. A password manager can sign in again in
+// the second the first session was made in, so the session, the demand and
+// the replacement all carry the same time. The replacement must get its
+// code without a second form, and the session it replaced must not.
+func TestStepUpWithinTheSameSecondAsTheOriginalSignIn(t *testing.T) {
+	for _, extra := range []url.Values{{"prompt": {"login"}}, {"max_age": {"0"}}} {
+		t.Run(extra.Encode(), func(t *testing.T) {
+			ts, st, cfg, plain := stepUpFixture(t)
+			// The whole exchange takes a few milliseconds. It starts just
+			// after a second begins, and a run that still crossed into the
+			// next one (a stalled machine) proves nothing and is repeated;
+			// the assertions are only made on a run that did not.
+			for attempt := 1; ; attempt++ {
+				time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second + 20*time.Millisecond)))
+				b := newBrowser(t, ts)
+				original := signInAged(t, b, st, cfg, "alice@example.com", 0)
+				oldCookie := b.cookies[cfg.PasswordCookieName].Value
+
+				resp, _ := b.get(stepUpAuthorize(extra))
+				formURL, resume := loginFormRedirect(t, resp, true)
+				demandedAt, _ := strconv.ParseInt(resume.Query().Get("reauth_after"), 10, 64)
+				// The session the form was demanded of is refused whatever
+				// the clock says.
+				again, _ := b.get(resume.String())
+				loginFormRedirect(t, again, true)
+
+				resp = submitLogin(t, b, formURL, "alice@example.com", plain)
+				if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != resume.String() {
+					t.Fatalf("forced login = %d %q", resp.StatusCode, resp.Header.Get("Location"))
+				}
+				replacement := b.cookies[cfg.PasswordCookieName].Value
+				if replacement == oldCookie {
+					t.Fatal("forced login kept the old session")
+				}
+				_, sess, err := st.ValidateAuthSession(context.Background(), hashSecret(replacement), time.Now().Unix(), time.Hour, time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sess.AuthTime.Unix() != original || demandedAt != original {
+					if attempt == 5 {
+						t.Fatalf("could not fit the exchange into one second in %d attempts", attempt)
+					}
+					continue
+				}
+
+				// One second for all three, and the replacement is accepted.
+				resp, _ = b.get(resume.String())
+				got := redeem(t, ts, cfg, callbackCode(t, resp))
+				if got.AuthTime != original {
+					t.Fatalf("auth_time = %d, want %d", got.AuthTime, original)
+				}
+				// The old cookie, still a live session, is still refused.
+				stale := newBrowser(t, ts)
+				stale.cookies[cfg.PasswordCookieName] = &http.Cookie{Name: cfg.PasswordCookieName, Value: oldCookie}
+				if me, _ := stale.get("/me"); me.StatusCode != http.StatusOK {
+					t.Fatalf("the replaced session should still be live for this check: /me = %d", me.StatusCode)
+				}
+				refused, _ := stale.get(resume.String())
+				loginFormRedirect(t, refused, true)
+				return
+			}
+		})
 	}
 }

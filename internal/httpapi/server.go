@@ -1023,7 +1023,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	identity := s.currentPasswordSession(r)
 	// stale: the browser is signed in, but not recently enough for what
 	// this request asks.
-	stale := identity != nil && fresh.demandsLogin(identity.Session.AuthTime.Unix(), now.Unix())
+	stale := identity != nil && fresh.demandsLogin(identity.Session.AuthTime.Unix(), now.Unix(), sessionMark(identity.Session.TokenHash))
 	// The session must carry the evidence the account's policy demands
 	// (forced change done, factor enrolled and proven) before it is worth
 	// anything here. level is what remains to be done, if anything.
@@ -1079,14 +1079,15 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	// sign-in answers; see authorizeResumeURI.
 	afterLogin := r.URL.RequestURI()
 	if fresh.asked() {
-		// Times are whole seconds. When the form is demanded of a session
-		// signed in during this very second, the marker is the next one, so
-		// that session can never be the answer to the demand it caused.
-		notBefore := now.Unix()
-		if stale && identity.Session.AuthTime.Unix() >= notBefore {
-			notBefore = identity.Session.AuthTime.Unix() + 1
+		// Sign-in times are whole seconds, so the time alone cannot tell
+		// the session the form is demanded of from one that replaces it
+		// within the same second. The resumed request therefore also names
+		// the session that must not be the one answering it.
+		notSession := ""
+		if identity != nil {
+			notSession = sessionMark(identity.Session.TokenHash)
 		}
-		afterLogin = authorizeResumeURI(q, notBefore)
+		afterLogin = authorizeResumeURI(q, now.Unix(), notSession)
 	}
 	if identity == nil {
 		http.Redirect(w, r, "/?return_to="+url.QueryEscape(afterLogin), http.StatusSeeOther)
@@ -1171,6 +1172,9 @@ type authorizeFreshness struct {
 	// after: reauth_after, a Unix time, or 0. Auth's own marker on the URL
 	// a forced sign-in resumes at; see authorizeResumeURI.
 	after int64
+	// notSession: reauth_not, the sessionMark of the session the form was
+	// demanded of, or "" when there was none. Only read with after.
+	notSession string
 }
 
 // asked reports whether the request says anything about freshness.
@@ -1182,32 +1186,36 @@ func (f authorizeFreshness) asked() bool {
 // is too old for the request, so the form must be shown.
 //
 // A resumed request (after > 0) is answered by exactly one thing: a sign-in
-// at or after the moment the form was demanded. That sign-in satisfies
-// max_age as well, including max_age=0, which nothing could satisfy a second
-// later otherwise; and an older session does not satisfy it even where
-// max_age alone would, so a failed or abandoned forced sign-in cannot be
-// stepped around with the session that was already there.
-func (f authorizeFreshness) demandsLogin(authTime, now int64) bool {
+// at or after the moment the form was demanded, in a session other than the
+// one it was demanded of. That sign-in satisfies max_age as well, including
+// max_age=0, which nothing could satisfy a second later otherwise; and the
+// session that was already there does not satisfy it even where max_age
+// alone would, so a failed or abandoned forced sign-in cannot be stepped
+// around with it. The session is told apart by its mark, not by its time:
+// times are whole seconds, and a password manager signs in again within the
+// second the first session was made in.
+func (f authorizeFreshness) demandsLogin(authTime, now int64, mark string) bool {
 	switch {
 	case f.promptLogin:
 		return true
 	case f.after > 0:
-		return authTime < f.after
+		return authTime < f.after || (f.notSession != "" && f.notSession == mark)
 	case f.maxAge >= 0:
 		return f.maxAge == 0 || now-authTime > f.maxAge
 	}
 	return false
 }
 
-// parseAuthorizeFreshness reads prompt, max_age and reauth_after. ok is false
-// for anything Auth does not implement or cannot read exactly one way: a
-// prompt other than none or login (consent, select_account, or a list such
-// as "login consent"), a max_age or reauth_after that is not a plain
-// non-negative decimal, and any of the three sent twice, where two readers
-// could disagree about which copy counts.
+// parseAuthorizeFreshness reads prompt, max_age, reauth_after and reauth_not.
+// ok is false for anything Auth does not implement or cannot read exactly one
+// way: a prompt other than none or login (consent, select_account, or a list
+// such as "login consent"), a max_age or reauth_after that is not a plain
+// non-negative decimal, a reauth_not that is not shaped like a sessionMark,
+// and any of the four sent twice, where two readers could disagree about
+// which copy counts.
 func parseAuthorizeFreshness(q url.Values) (prompt string, f authorizeFreshness, ok bool) {
 	f.maxAge = -1
-	for _, name := range []string{"prompt", "max_age", "reauth_after"} {
+	for _, name := range []string{"prompt", "max_age", "reauth_after", "reauth_not"} {
 		if len(q[name]) > 1 {
 			return "", f, false
 		}
@@ -1236,6 +1244,12 @@ func parseAuthorizeFreshness(q url.Values) (prompt string, f authorizeFreshness,
 		}
 		f.after = n
 	}
+	if q.Has("reauth_not") {
+		f.notSession = q.Get("reauth_not")
+		if !validSessionMark(f.notSession) {
+			return "", f, false
+		}
+	}
 	return prompt, f, true
 }
 
@@ -1255,25 +1269,51 @@ func decimalParam(raw string, maxDigits int) (int64, bool) {
 	return n, true
 }
 
+// sessionMark names a session on a resumed authorization request without
+// being of any use against it: a truncated digest of the stored token hash,
+// itself a digest of the cookie's 256-bit secret. It is not a credential and
+// nothing accepts it as one; it only answers "is this the same session".
+func sessionMark(tokenHash string) string {
+	sum := sha256.Sum256([]byte("auth/authorize/reauth_not/v1\x00" + tokenHash))
+	return base64.RawURLEncoding.EncodeToString(sum[:16])
+}
+
+// validSessionMark: the 22 base64url characters sessionMark produces.
+func validSessionMark(raw string) bool {
+	if len(raw) != 22 {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if c := raw[i]; !isASCIIAlphaNumeric(c) && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 // authorizeResumeURI is the authorization request to come back to after the
-// sign-in it demanded: the same request with prompt=login taken off and
-// reauth_after set to notBefore, the earliest sign-in time that answers it. Left as it was, prompt=login (or max_age=0) would
-// demand the form again the moment the person returned from it. The marker
-// is what keeps the demand in force meanwhile: only a session signed in at
-// or after it gets a code.
+// sign-in it demanded: the same request with prompt=login taken off,
+// reauth_after set to notBefore (the moment of the demand) and reauth_not to
+// the mark of the session it was demanded of, if there was one. Left as it
+// was, prompt=login (or max_age=0) would demand the form again the moment
+// the person returned from it. The markers are what keep the demand in force
+// meanwhile: only another session, signed in at or after it, gets a code.
 //
-// The marker travels in the browser, like the rest of the request, so it is
-// no stronger than prompt and max_age themselves: someone who edits their
-// own URL can drop any of them. What an application relies on is the signed
-// auth_time claim, which it must check (docs/INTEGRATION.md).
-func authorizeResumeURI(q url.Values, notBefore int64) string {
+// The markers travel in the browser, like the rest of the request, so they
+// are no stronger than prompt and max_age themselves: someone who edits
+// their own URL can drop any of them. What an application relies on is the
+// signed auth_time claim, which it must check (docs/INTEGRATION.md).
+func authorizeResumeURI(q url.Values, notBefore int64, notSession string) string {
 	next := url.Values{}
 	for name, values := range q {
-		if name != "prompt" {
+		if name != "prompt" && name != "reauth_not" {
 			next[name] = values
 		}
 	}
 	next.Set("reauth_after", strconv.FormatInt(notBefore, 10))
+	if notSession != "" {
+		next.Set("reauth_not", notSession)
+	}
 	return "/authorize?" + next.Encode()
 }
 
