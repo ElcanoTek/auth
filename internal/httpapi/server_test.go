@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	gotoken "go/token"
 	"io"
 	"log"
 	"net/http"
@@ -1561,6 +1564,40 @@ func TestClientSourceBucketsIPv6ByItsSlash64(t *testing.T) {
 		}
 		if got := clientSource(r); got != tc.want {
 			t.Errorf("clientSource(peer %s, forwarded %q) = %q, want %q", tc.peer, tc.forwarded, got, tc.want)
+		}
+	}
+}
+
+// Every rate-limit key and audit source must come from clientSource, so an
+// IPv6 client is always its /64: a handler that keyed by clientIP directly
+// would hand a /64 back its 2^64 budgets (and uncoalesced audit rows) while
+// the spray test below, which drives only /login, stayed green.
+func TestOnlyClientSourceReadsTheClientAddress(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range files {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		tree, err := parser.ParseFile(gotoken.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range tree.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name == "clientSource" {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "clientIP" {
+						t.Errorf("%s: %s calls clientIP; key the client by clientSource", path, fn.Name.Name)
+					}
+				}
+				return true
+			})
 		}
 	}
 }

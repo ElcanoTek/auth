@@ -826,8 +826,9 @@ removing an authenticator, new recovery codes), which still asks for the
 password. A stolen console session is
 therefore not enough to lock people out, mint an account or widen what one
 can reach (a team decides what is shared with its members in team-synced
-applications such as Fleet). Signing yourself out is the only console write
-that is not gated. On a server without `AUTH_MFA_KEY`
+applications such as Fleet). Signing yourself out and **Send a new link**
+(which emails an account's own address a fresh invite or reset link and
+changes no password) are the only console writes that are not gated. On a server without `AUTH_MFA_KEY`
 the sensitive actions are only available from the `auth` CLI on the box.
 Every gated change repeats the live-session, administrator and fresh
 authenticator checks inside the same transaction that makes it, so an
@@ -1105,7 +1106,9 @@ which read those settings from `.env.local` through the `auth` wrapper.
 
 The login rate limiter and the audit log key on the client IP as seen by
 auth-server, which takes the **last** `X-Forwarded-For` hop when the peer is
-loopback (Caddy). That is correct for the documented layout: Caddy on the
+loopback (Caddy). An IPv6 client counts as its /64 network (one subscriber is
+normally given a whole /64, so rotating addresses inside it gets no fresh
+budget); an IPv4 address counts on its own. That is correct for the documented layout: Caddy on the
 same box, terminating TLS, one hop. If a client fronts the auth hostname
 with a proxying CDN (Cloudflare "orange cloud"), the last hop becomes the
 CDN edge and every visitor shares one rate bucket. Before enabling that,
