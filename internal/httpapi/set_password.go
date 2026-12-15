@@ -65,7 +65,7 @@ func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	now := time.Now()
 	token := r.PostFormValue("token")
-	ipRateKey := s.rateKey("link-ip", clientIP(r))
+	ipRateKey := s.rateKey("link-ip", clientSource(r))
 	attempt, limited, err := s.reserveLinkAttempt(ctx, ipRateKey, now)
 	if err != nil {
 		logUnlessCancelled("reserve link attempt", err)

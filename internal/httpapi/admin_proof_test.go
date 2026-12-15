@@ -28,13 +28,14 @@ func TestConsoleWritesPassTheActorProof(t *testing.T) {
 		"SetAccountMFARequired": "SetAccountMFARequiredBy", "ResetMFA": "ResetMFABy",
 		"SetMFAPolicy": "SetMFAPolicyBy", "SetApplicationAccess": "SaveAccountAccess",
 		"SetApplicationAccessWithSettings": "SaveAccountAccess",
+		"ChangeAccountTeam":                "ChangeAccountTeamBy", "SetAccountTeam": "ChangeAccountTeamBy",
 	}
 	// The proof argument each checked call must receive (revokeProof is nil
 	// only for an administrator signing themself out, which is ungated).
 	proofArg := map[string]int{
 		"ResetPasswordWithLinkBy": 4, "SetAccountDisabledBy": 4, "SetAccountAdminBy": 4, "RevokeAllAuthSessionsBy": 3,
 		"CreateAccountBy": 3, "SetApplicationDisabledBy": 4, "SetAccountMFARequiredBy": 4, "ResetMFABy": 4,
-		"SetMFAPolicyBy": 4, "SaveAccountAccess": 4,
+		"SetMFAPolicyBy": 4, "SaveAccountAccess": 4, "ChangeAccountTeamBy": 4,
 	}
 	seen := map[string]bool{}
 	ast.Inspect(file, func(n ast.Node) bool {

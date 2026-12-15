@@ -1542,6 +1542,14 @@ func (s *Store) SetAccountTeam(ctx context.Context, email, team string, now int6
 // when team matches it ignoring case. before == after is no change, so a
 // caller can say what happened rather than what was asked.
 func (s *Store) ChangeAccountTeam(ctx context.Context, email, team string, now int64) (before, after string, err error) {
+	return s.ChangeAccountTeamBy(ctx, email, team, "", nil, now)
+}
+
+// ChangeAccountTeamBy is ChangeAccountTeam with the in-transaction actor
+// check: team membership decides what is shared with the account in
+// team-synced applications, so the console's change is gated like a rename.
+// proof is nil from the root CLI.
+func (s *Store) ChangeAccountTeamBy(ctx context.Context, email, team, actorID string, proof *ActorProof, now int64) (before, after string, err error) {
 	team, err = NormalizeTeam(team)
 	if err != nil {
 		return "", "", err
@@ -1555,6 +1563,9 @@ func (s *Store) ChangeAccountTeam(ctx context.Context, email, team string, now i
 		return "", "", err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := requireActorTx(ctx, tx, actorID, proof, now); err != nil {
+		return "", "", err
+	}
 	// Read under the write transaction, so before is the team this write
 	// replaced (the account read above may be older).
 	if err := tx.QueryRowContext(ctx, `SELECT team FROM accounts WHERE id = ?`, a.ID).Scan(&before); err != nil {

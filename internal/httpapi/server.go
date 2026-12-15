@@ -46,6 +46,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -330,7 +331,7 @@ func (s *Server) handleMagic(w http.ResponseWriter, r *http.Request) {
 	// Every request counts, including ones for a disallowed domain. A hit
 	// looks exactly like a send.
 	if s.cfg.MagicRatePerIP > 0 {
-		limited, err := s.reserveMagicClientAttempt(r.Context(), s.rateKey("magic-ip", clientIP(r)), now)
+		limited, err := s.reserveMagicClientAttempt(r.Context(), s.rateKey("magic-ip", clientSource(r)), now)
 		if err != nil {
 			logUnlessCancelled("rate count (per-client)", err)
 			s.bounceWithErr(w, r, errInternal)
@@ -653,7 +654,7 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
 	plain := r.FormValue("password")
 	now := time.Now()
-	ipRateKey := s.rateKey("ip", clientIP(r))
+	ipRateKey := s.rateKey("ip", clientSource(r))
 	account, valid, err := s.authenticatePassword(r.Context(), email, plain, ipRateKey, now, "login", true)
 	if err != nil {
 		logUnlessCancelled("password authentication", err)
@@ -899,7 +900,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	current, next, confirm := r.FormValue("current_password"), r.FormValue("new_password"), r.FormValue("confirm_password")
 	now := time.Now()
-	ipRateKey := s.rateKey("ip", clientIP(r))
+	ipRateKey := s.rateKey("ip", clientSource(r))
 	account, valid, authErr := s.authenticatePassword(r.Context(), identity.Account.NormalizedEmail, current, ipRateKey, now, "password_change", false)
 	if authErr != nil || !valid || account.ID != identity.Account.ID {
 		if authErr != nil {
@@ -1349,7 +1350,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	ipRateKey := s.rateKey("ip", clientIP(r))
+	ipRateKey := s.rateKey("ip", clientSource(r))
 	// Token-endpoint refusals are the signal for a stolen or brute-forced
 	// client secret and for code replay. Coalesced per source per window, the
 	// same way rate-limit events are, so a flood cannot grow the audit table.
@@ -1819,7 +1820,7 @@ func (s *Server) handlePasswordLogout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if userID != "" {
-			_ = s.store.RecordAudit(r.Context(), "session.logged_out", userID, s.rateKey("ip", clientIP(r)), now.Unix())
+			_ = s.store.RecordAudit(r.Context(), "session.logged_out", userID, s.rateKey("ip", clientSource(r)), now.Unix())
 		}
 	}
 	// An incomplete login in this browser ends with the sign-out as well.
@@ -2122,6 +2123,29 @@ func (s *Server) rateKey(kind, value string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
+// clientSource is the client as rate limits and audit sources key it (always
+// through rateKey): an IPv4 address exactly, an IPv6 address as its /64.
+// An IPv6 subscriber is normally given a whole /64, so keying by the full
+// address would hand one client 2^64 separate budgets to rotate through. An
+// IPv4-mapped IPv6 address is the IPv4 address it carries. Anything that is
+// not an address is kept as given.
+func clientSource(r *http.Request) string {
+	raw := clientIP(r)
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return raw
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	network, err := addr.WithZone("").Prefix(64)
+	if err != nil {
+		return raw
+	}
+	return network.String()
+}
+
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -2167,8 +2191,9 @@ func (s *Server) defaultDest() string {
 // configured allowlist. Returns "" for anything not allowed; the
 // caller picks a safe default.
 //
-// Accepts absolute URLs (must match an allowed host) and absolute paths
-// (those serve from the auth host itself, so they're always safe).
+// Accepts absolute URLs (must match an allowed host, and be https when
+// cookies are secure) and absolute paths (those serve from the auth host
+// itself, so they're always safe).
 func (s *Server) resolveReturnTo(raw string) string {
 	if raw == "" {
 		return ""
@@ -2194,7 +2219,9 @@ func (s *Server) resolveReturnTo(raw string) string {
 		// confuse allowlists; no legitimate application is addressed that way.
 		return ""
 	}
-	if u.Scheme != "https" && u.Scheme != "http" {
+	// Plain http only in development: with secure cookies (production) the
+	// hop after sign-in must not leave TLS, matching the issuer's own scheme.
+	if u.Scheme != "https" && (u.Scheme != "http" || s.cfg.CookieSecure) {
 		return ""
 	}
 	for _, h := range s.cfg.ReturnToHosts {

@@ -1538,6 +1538,74 @@ func TestClientIPUsesLastForwardedHop(t *testing.T) {
 	}
 }
 
+// Rate limits and audit sources key an IPv6 client by its /64: one
+// subscriber is normally handed a whole /64, so the full address would give a
+// single client 2^64 separate budgets. IPv4 stays exact, and an IPv4-mapped
+// IPv6 address is the IPv4 address it carries.
+func TestClientSourceBucketsIPv6ByItsSlash64(t *testing.T) {
+	for _, tc := range []struct{ peer, forwarded, want string }{
+		{"198.51.100.5:4242", "", "198.51.100.5"},
+		{"127.0.0.1:4242", "203.0.113.7", "203.0.113.7"},
+		{"[2001:db8:1:2:aaaa:bbbb:cccc:dddd]:4242", "", "2001:db8:1:2::/64"},
+		{"127.0.0.1:4242", "2001:db8:1:2::1", "2001:db8:1:2::/64"},
+		{"127.0.0.1:4242", "2001:DB8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"},
+		{"[fe80::1%eth0]:4242", "", "fe80::/64"},
+		{"127.0.0.1:4242", "::ffff:203.0.113.9", "203.0.113.9"},
+		// Not an address at all: kept as given, as before.
+		{"127.0.0.1:4242", "unknown", "unknown"},
+	} {
+		r, _ := http.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = tc.peer
+		if tc.forwarded != "" {
+			r.Header.Set("X-Forwarded-For", tc.forwarded)
+		}
+		if got := clientSource(r); got != tc.want {
+			t.Errorf("clientSource(peer %s, forwarded %q) = %q, want %q", tc.peer, tc.forwarded, got, tc.want)
+		}
+	}
+}
+
+// A password spray that rotates through addresses of one IPv6 /64 shares a
+// single per-address budget, and another /64 keeps its own.
+func TestPasswordSprayFromOneIPv6Slash64SharesOneBudget(t *testing.T) {
+	ts, _, cfg, plain := newPasswordTestServer(t, false)
+	cfg.PasswordRatePerIP = 3
+	cfg.PasswordRatePerEmail = 100
+	login := func(from, email, password string) *http.Cookie {
+		t.Helper()
+		csrf := getCSRFCookie(t, ts.URL+"/", "auth_csrf")
+		form := url.Values{"email": {email}, "password": {password}, "csrf_token": {csrf.Value}}
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/login", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		// The test server's peer is loopback, so it speaks for the client as
+		// Caddy does in production.
+		req.Header.Set("X-Forwarded-For", from)
+		req.AddCookie(csrf)
+		resp, err := noFollowClient().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		for _, c := range resp.Cookies() {
+			if c.Name == cfg.PasswordCookieName && c.Value != "" {
+				return c
+			}
+		}
+		return nil
+	}
+	for i, email := range []string{"ann@example.com", "ben@example.com", "cat@example.com"} {
+		if login(fmt.Sprintf("2001:db8:1:2::%x", i+1), email, "wrong-password-on-purpose") != nil {
+			t.Fatalf("a wrong password signed %s in", email)
+		}
+	}
+	if login("2001:db8:1:2:ffff::4", "alice@example.com", plain) != nil {
+		t.Fatal("a fourth address in the same /64 got a fresh per-address budget")
+	}
+	if login("2001:db8:1:3::1", "alice@example.com", plain) == nil {
+		t.Fatal("another /64 was limited by this one's failures")
+	}
+}
+
 func TestPasswordLoginFailuresAndLimitsAreAudited(t *testing.T) {
 	ts, st, cfg, plain := newPasswordTestServer(t, false)
 	cfg.PasswordRatePerEmail = 1
