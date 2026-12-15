@@ -438,7 +438,8 @@ After wiring, run this check from a private browser window:
 
 If step 1 succeeds but step 2 lands you on the Auth host, magic mode's
 `return_to` was rejected by the allowlist (`AUTH_RETURN_TO_HOSTS`; by default
-any subdomain of `AUTH_COOKIE_DOMAIN`), or password mode's callback did not
+any subdomain of `AUTH_COOKIE_DOMAIN`, and `https` only while
+`AUTH_COOKIE_SECURE` is on), or password mode's callback did not
 exactly match the registered one.
 
 If step 3 fails, the cookie isn't being saved: usually `AUTH_COOKIE_DOMAIN` is

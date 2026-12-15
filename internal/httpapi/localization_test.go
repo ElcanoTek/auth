@@ -201,6 +201,29 @@ func TestLocalizedValuesRemainEscapedAndUntranslated(t *testing.T) {
 	}
 }
 
+// A gated action's description reaches translate as a variable, which the
+// literal scan below cannot see: gate words it as written ("... before
+// changing teams.") and the code popup capitalizes it ("Changing teams needs
+// ..."). Both spellings need a translation.
+func TestGatedActionDescriptionsHaveTranslations(t *testing.T) {
+	var descriptions []string
+	for _, what := range sensitiveActions {
+		descriptions = append(descriptions, what)
+	}
+	for _, what := range batchGated {
+		descriptions = append(descriptions, what)
+	}
+	for _, what := range descriptions {
+		for _, source := range []string{what, strings.ToUpper(what[:1]) + what[1:]} {
+			for _, lang := range []string{"es", "pt"} {
+				if _, ok := languageCatalogs[lang][source]; !ok {
+					t.Errorf("%s missing %q", lang, source)
+				}
+			}
+		}
+	}
+}
+
 func TestStaticGoMessagesHaveTranslations(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {

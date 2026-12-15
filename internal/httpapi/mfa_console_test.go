@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -217,6 +218,8 @@ func TestUnenrolledAdministratorIsSentToEnrollBeforeSensitiveChanges(t *testing.
 		{"action": {"create"}, "email": {"eve@example.com"}, "admin": {"on"}},
 		{"action": {"create"}, "email": {"eve@example.com"}},
 		{"action": {"batch"}, "op": {"signout"}, "emails": {"bob@example.com"}},
+		{"action": {"set-team"}, "email": {"bob@example.com"}, "team": {"Ops"}},
+		{"action": {"batch"}, "op": {"team"}, "team": {"Trading"}, "emails": {"bob@example.com"}},
 		{"action": {"disable-app"}, "app": {"fleet"}},
 		{"action": {"step-up"}, "code": {"123456"}, "email": {"eve@example.com"}},
 	} {
@@ -227,7 +230,7 @@ func TestUnenrolledAdministratorIsSentToEnrollBeforeSensitiveChanges(t *testing.
 	}
 	policy, _ := st.MFAPolicy(context.Background())
 	bob, _ := st.PasswordAccountByEmail(context.Background(), "bob@example.com")
-	if policy.Mode != mfa.ModeOptional || bob.DisabledAt != nil || bob.MFARequired || bob.IsAdmin || bob.MustChangePassword {
+	if policy.Mode != mfa.ModeOptional || bob.DisabledAt != nil || bob.MFARequired || bob.IsAdmin || bob.MustChangePassword || bob.Team != "" {
 		t.Fatalf("something was written: policy=%s bob=%+v", policy.Mode, bob)
 	}
 	if resp, _ := bobSession.get("/account"); resp.StatusCode != http.StatusOK {
@@ -241,14 +244,6 @@ func TestUnenrolledAdministratorIsSentToEnrollBeforeSensitiveChanges(t *testing.
 	}
 	if app, _ := st.ApplicationByID(context.Background(), "fleet"); app.DisabledAt != nil {
 		t.Fatal("application disabled by a refused action")
-	}
-	// The one console write that stays open to them is the team, alone
-	// or in a batch, plus signing themself out.
-	if _, page := alice.post(url.Values{"action": {"set-team"}, "email": {"bob@example.com"}, "team": {"Ops"}}); !strings.Contains(page, "bob@example.com was added to team Ops.") {
-		t.Fatalf("team by unenrolled admin:\n%s", page)
-	}
-	if _, page := alice.post(url.Values{"action": {"batch"}, "op": {"team"}, "team": {"Trading"}, "emails": {"bob@example.com"}}); !strings.Contains(page, "Added to team Trading: bob@example.com (1).") {
-		t.Fatalf("batch team by unenrolled admin:\n%s", page)
 	}
 }
 
@@ -939,10 +934,10 @@ func TestStepUpCarriesOnlyGatedRequests(t *testing.T) {
 		path string
 		form url.Values
 	}{
-		{"/admin", url.Values{"action": {"step-up"}, "pending_action": {"set-team"}, "code": {"123456"}}},
+		{"/admin", url.Values{"action": {"step-up"}, "pending_action": {"send-link"}, "code": {"123456"}}},
 		{"/admin", url.Values{"action": {"step-up"}, "pending_action": {"create"}, "code": {"123456"}}},
 		{"/admin", url.Values{"action": {"step-up"}, "pending_action": {"set-policy", "disable"}, "code": {"123456"}}},
-		{"/admin", url.Values{"action": {"step-up"}, "pending_action": {"batch"}, "op": {"team"}, "code": {"123456"}}},
+		{"/admin", url.Values{"action": {"step-up"}, "pending_action": {"batch"}, "op": {"no-such-op"}, "code": {"123456"}}},
 		{"/admin", url.Values{"action": {"step-up"}, "pending_action": {"no-such-action"}, "code": {"123456"}}},
 		// A field the popups would carry, supplied in the URL instead.
 		{"/admin?email=bob@example.com", url.Values{"action": {"disable"}}},
@@ -971,6 +966,119 @@ func TestEveryGatedActionCanBeCarried(t *testing.T) {
 		if _, ok := pendingFields[action]; !ok {
 			t.Errorf("gated action %q has no pendingFields entry", action)
 		}
+	}
+}
+
+// A team change, alone or in a batch, is gated like a rename: team
+// membership decides what is shared with a person in team-synced apps such as
+// Fleet, so a stale administrator session must not be enough to move anyone.
+// Nothing changes until the code and Confirm; then Confirm applies the
+// carried request.
+func TestTeamChangesAskForTheCodeThenConfirm(t *testing.T) {
+	ts, st, cfg, plain := adminFixture(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	if _, err := st.CreatePasswordAccount(ctx, "carol@example.com", mustHash(t, plain), false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAccountTeam(ctx, "carol@example.com", "Desk", now); err != nil {
+		t.Fatal(err)
+	}
+	teamOf := func(email string) string {
+		t.Helper()
+		a, err := st.PasswordAccountByEmail(ctx, email)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.Team
+	}
+	for i, tc := range []struct {
+		name, why, question, detail, notice string
+		form                                url.Values
+		want                                map[string]string
+	}{
+		{
+			name: "one account", form: url.Values{"action": {"set-team"}, "email": {"bob@example.com"}, "team": {"Finance"}},
+			why: "Changing someone&#39;s team needs your authenticator code", question: "Put bob@example.com on team Finance?",
+			notice: "bob@example.com was added to team Finance.", want: map[string]string{"bob@example.com": "Finance"},
+		},
+		{
+			name: "remove one", form: url.Values{"action": {"set-team"}, "email": {"carol@example.com"}, "team": {""}},
+			why: "Changing someone&#39;s team needs your authenticator code", question: "Remove carol@example.com from team Desk?",
+			notice: "carol@example.com was removed from team Desk.", want: map[string]string{"carol@example.com": ""},
+		},
+		{
+			name: "batch", form: url.Values{"action": {"batch"}, "op": {"team"}, "team": {"Desk"}, "emails": {"bob@example.com", "carol@example.com"}},
+			why: "Changing teams needs your authenticator code", question: "Put 2 accounts on team Desk?", detail: "bob@example.com, carol@example.com.",
+			notice: "Added to team Desk: bob@example.com, carol@example.com (2).", want: map[string]string{"bob@example.com": "Desk", "carol@example.com": "Desk"},
+		},
+		{
+			name: "batch removal", form: url.Values{"action": {"batch"}, "op": {"team"}, "team": {""}, "emails": {"bob@example.com", "carol@example.com"}},
+			why: "Changing teams needs your authenticator code", question: "Remove 2 accounts from their team?", detail: "bob@example.com, carol@example.com.",
+			notice: "Removed from their team: bob@example.com, carol@example.com (2).", want: map[string]string{"bob@example.com": "", "carol@example.com": ""},
+		},
+	} {
+		// Each case has its own administrator, so each step-up code is the
+		// first one its authenticator accepts after sign-in.
+		admin := fmt.Sprintf("admin%d@example.com", i)
+		if _, err := st.CreatePasswordAccount(ctx, admin, mustHash(t, plain), false, now); err != nil {
+			t.Fatal(err)
+		}
+		makeAdmin(t, st, admin)
+		alice, secret := adminSignedInWithFactor(t, ts, st, cfg.MFAKeyring, admin, plain)
+		before := map[string]string{}
+		for email := range tc.want {
+			before[email] = teamOf(email)
+		}
+		cfg.MFAReauthWindow = time.Nanosecond
+		_, page := alice.post("/admin", tc.form)
+		if popup := dialogForm(t, page, "step-up"); !strings.Contains(popup, tc.why) {
+			t.Fatalf("%s: a stale session got no code popup:\n%s", tc.name, page)
+		}
+		for email, team := range before {
+			if got := teamOf(email); got != team {
+				t.Fatalf("%s: %s moved to %q by a stale session", tc.name, email, got)
+			}
+		}
+		_, page = alice.post("/admin", withValues(renderedForm(t, page, "step-up"), url.Values{"code": {codeFor(t, secret, time.Now().Add(mfa.Period*time.Second))}}))
+		confirm := dialogForm(t, page, "confirm-change")
+		if !strings.Contains(confirm, "Code accepted. Nothing has changed yet.") || !strings.Contains(confirm, tc.question) || !strings.Contains(confirm, tc.detail) {
+			t.Fatalf("%s: confirm popup:\n%s", tc.name, confirm)
+		}
+		for email, team := range before {
+			if got := teamOf(email); got != team {
+				t.Fatalf("%s: %s moved to %q before Confirm", tc.name, email, got)
+			}
+		}
+		cfg.MFAReauthWindow = 0
+		if _, page = alice.post("/admin", renderedForm(t, page, "confirm-change")); !strings.Contains(page, tc.notice) {
+			t.Fatalf("%s: Confirm:\n%s", tc.name, page)
+		}
+		for email, team := range tc.want {
+			if got := teamOf(email); got != team {
+				t.Fatalf("%s: %s is on %q after Confirm, want %q", tc.name, email, got, team)
+			}
+		}
+	}
+	// Where team sync sends teams to Fleet, the confirm popup says so.
+	if err := st.SetApplicationBackchannelLogoutURI(ctx, "fleet", "https://fleet.example.com/api/auth/backchannel-logout", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetApplicationTeamSync(ctx, "fleet", true, now); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{store: st, cfg: cfg}
+	req := httptest.NewRequest(http.MethodPost, "/admin", nil)
+	synced := "Fleet gets the change too, so what is shared with them there by team changes with it."
+	one := &pendingChange{Action: "set-team", Fields: []pendingField{{"email", "bob@example.com"}, {"team", "Finance"}}}
+	srv.describeChange(req, one)
+	if one.Question != "Put bob@example.com on team Finance?" || one.Detail != synced {
+		t.Fatalf("synced team confirm = %q %q", one.Question, one.Detail)
+	}
+	batch := &pendingChange{Action: "batch", Fields: []pendingField{{"op", "team"}, {"emails", "bob@example.com"}, {"team", "Finance"}}}
+	srv.describeChange(req, batch)
+	if batch.Question != "Put 1 account on team Finance?" || batch.Detail != "bob@example.com. "+synced {
+		t.Fatalf("synced batch team confirm = %q %q", batch.Question, batch.Detail)
 	}
 }
 
@@ -1187,8 +1295,8 @@ func TestAppsPageHasYourAccount(t *testing.T) {
 // A page that follows a change to the administrator's own team shows the new
 // team in Your account (TestTeamRenameFromTheConsole covers a rename).
 func TestYourAccountShowsATeamChangedOnThisRequest(t *testing.T) {
-	ts, _, cfg, plain := adminFixture(t)
-	alice := loginAdmin(t, ts, cfg, "alice@example.com", plain)
+	ts, st, cfg, plain := adminFixture(t)
+	alice := loginAdminWithFactor(t, ts, st, cfg, "alice@example.com", plain)
 	resp, page := alice.post(url.Values{"action": {"set-team"}, "email": {"alice@example.com"}, "team": {"Trading"}})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("set-team: %d\n%s", resp.StatusCode, page)

@@ -31,7 +31,7 @@ func TestResolveReturnTo(t *testing.T) {
 		{"suffix-confusion attack", "https://example.com.evil.com/", ""},
 		{"javascript: scheme", "javascript:alert(1)", ""},
 		{"malformed", "::::not a url", ""},
-		{"http allowed too", "http://chat.example.com/x", "http://chat.example.com/x"},
+		{"http allowed without secure cookies (development)", "http://chat.example.com/x", "http://chat.example.com/x"},
 		{"bare cookie domain", "https://example.com/x", "https://example.com/x"},
 		// Browsers parse "\" as "/", so these are scheme-relative to evil.com
 		// even though url.Parse sees a path.
@@ -51,6 +51,30 @@ func TestResolveReturnTo(t *testing.T) {
 				t.Errorf("resolveReturnTo(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// With secure cookies (production) a return target on an allowed host must
+// be https: a plain-http hop after sign-in would carry the user, and whatever
+// the application does next, over an unencrypted connection. A relative path
+// still serves from the auth host itself.
+func TestResolveReturnToRequiresHTTPSWithSecureCookies(t *testing.T) {
+	s := &Server{cfg: &config.Config{CookieSecure: true, ReturnToHosts: []string{".example.com", "localhost"}}}
+	for in, want := range map[string]string{
+		"https://chat.example.com/x": "https://chat.example.com/x",
+		"http://chat.example.com/x":  "",
+		"HTTP://chat.example.com/x":  "",
+		"http://localhost/x":         "",
+		"/account":                   "/account",
+	} {
+		if got := s.resolveReturnTo(in); got != want {
+			t.Errorf("resolveReturnTo(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// A plain-http default is not used either; the auth host's own page is.
+	s.cfg.DefaultReturnTo, s.cfg.LoginMode = "http://home.example.com", "password"
+	if got := s.defaultDest(); got != "/account" {
+		t.Errorf("defaultDest() with an http default = %q, want /account", got)
 	}
 }
 

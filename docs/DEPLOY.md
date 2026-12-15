@@ -809,7 +809,8 @@ Sensitive actions need the administrator's own second factor. Creating an
 account, changing its applications or administrator status, disabling or
 enabling it, resetting a password, signing someone else out, changing the
 two-factor policy or a per-account requirement, resetting someone's
-authenticator, and disabling or enabling an application all require that the acting
+authenticator, moving someone onto or off a team (alone or in a batch) or
+renaming a team, and disabling or enabling an application all require that the acting
 administrator has an authenticator and entered its code less than five
 minutes ago (a sign-in with the code counts; the Security page's step-up
 counts; a recovery-code sign-in does not). When a change is refused for that
@@ -824,8 +825,10 @@ re-verification, so it does not unlock the Security page (replacing or
 removing an authenticator, new recovery codes), which still asks for the
 password. A stolen console session is
 therefore not enough to lock people out, mint an account or widen what one
-can reach. Team tags (alone or in a batch) and signing yourself out are the
-only console writes that are not gated. On a server without `AUTH_MFA_KEY`
+can reach (a team decides what is shared with its members in team-synced
+applications such as Fleet). Signing yourself out and **Send a new link**
+(which emails an account's own address a fresh invite or reset link and
+changes no password) are the only console writes that are not gated. On a server without `AUTH_MFA_KEY`
 the sensitive actions are only available from the `auth` CLI on the box.
 Every gated change repeats the live-session, administrator and fresh
 authenticator checks inside the same transaction that makes it, so an
@@ -1103,7 +1106,9 @@ which read those settings from `.env.local` through the `auth` wrapper.
 
 The login rate limiter and the audit log key on the client IP as seen by
 auth-server, which takes the **last** `X-Forwarded-For` hop when the peer is
-loopback (Caddy). That is correct for the documented layout: Caddy on the
+loopback (Caddy). An IPv6 client counts as its /64 network (one subscriber is
+normally given a whole /64, so rotating addresses inside it gets no fresh
+budget); an IPv4 address counts on its own. That is correct for the documented layout: Caddy on the
 same box, terminating TLS, one hop. If a client fronts the auth hostname
 with a proxying CDN (Cloudflare "orange cloud"), the last hop becomes the
 CDN edge and every visitor shares one rate bucket. Before enabling that,
@@ -1309,7 +1314,10 @@ fixed rolling windows; on a hit the user gets the same "check your inbox" page
   **15 min** (default `30`). Checked first, before the domain allowlist, so
   every request counts, including ones for a disallowed domain. The client
   address is Caddy's forwarded address (the last `X-Forwarded-For` hop, trusted
-  only from loopback) and is stored only as a keyed hash.
+  only from loopback) and is stored only as a keyed hash. An IPv6 client
+  counts as its /64 network (one subscriber is normally given a whole /64), so
+  rotating addresses inside it does not reset this or any other per-address
+  limit; an IPv4 address counts on its own.
 - `AUTH_MAGIC_RATE_PER_EMAIL` — max links per email per **15 min** (default `10`).
 - `AUTH_MAGIC_GLOBAL_LIMIT` — max links across all emails per **60 min** (default `500`).
 

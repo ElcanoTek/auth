@@ -867,6 +867,29 @@ func TestRenameTeamChecksTheActor(t *testing.T) {
 	}
 }
 
+// A console team change checks the administrator's proof inside its
+// transaction, like a rename: a stale one moves nobody.
+func TestChangeAccountTeamChecksTheActor(t *testing.T) {
+	s, alice, now := mfaFixture(t)
+	ctx := context.Background()
+	if err := s.SetAccountAdmin(ctx, alice.Email, true, now); err != nil {
+		t.Fatal(err)
+	}
+	enroll(t, s, alice, "", now)
+	evidenceSession(t, s, alice, "alice-s", "pwd otp", now, now)
+	stale := &ActorProof{SessionHash: "alice-s", FreshAfter: now + 30, RequireFactor: true}
+	if _, _, err := s.ChangeAccountTeamBy(ctx, alice.Email, "Finance", alice.ID, stale, now+1); !errors.Is(err, ErrActorNotFresh) {
+		t.Fatalf("stale proof: %v", err)
+	}
+	if a, _ := s.PasswordAccountByEmail(ctx, alice.Email); a.Team != "" {
+		t.Fatalf("team changed with a stale proof: %q", a.Team)
+	}
+	fresh := &ActorProof{SessionHash: "alice-s", FreshAfter: now - 60, RequireFactor: true}
+	if before, after, err := s.ChangeAccountTeamBy(ctx, alice.Email, "Finance", alice.ID, fresh, now+2); err != nil || before != "" || after != "Finance" {
+		t.Fatalf("fresh proof: %q -> %q, %v", before, after, err)
+	}
+}
+
 // The confirm popup's preview resolves a rename exactly as RenameTeam does,
 // case variants included.
 func TestPreviewTeamRenameMatchesTheRename(t *testing.T) {

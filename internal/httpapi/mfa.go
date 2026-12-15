@@ -320,7 +320,7 @@ func (s *Server) completeLogin(w http.ResponseWriter, r *http.Request, tr store.
 	}
 	s.setSessionCookies(w, raw, csrf, absolute)
 	s.clearLoginTxCookie(w)
-	_ = s.store.RecordAudit(r.Context(), "login.succeeded", account.ID, s.rateKey("ip", clientIP(r)), now.Unix())
+	_ = s.store.RecordAudit(r.Context(), "login.succeeded", account.ID, s.rateKey("ip", clientSource(r)), now.Unix())
 	http.Redirect(w, r, s.loginTxDest(tr), http.StatusSeeOther)
 	return nil
 }
@@ -382,7 +382,7 @@ func (s *Server) factorProof(r *http.Request, account store.Account, code, recov
 // without checking anything.
 func (s *Server) mfaAttempt(r *http.Request, userID string, now time.Time) (ids []int64, ipKey string, limited bool, err error) {
 	ctx := r.Context()
-	ipKey = s.rateKey("ip", clientIP(r))
+	ipKey = s.rateKey("ip", clientSource(r))
 	userKey := s.rateKey("mfa-user", userID)
 	globalKey := s.rateKey("mfa-global", "all")
 	// All three limits are checked, then all three rows reserved, under one
@@ -496,7 +496,7 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, store.ErrEmailCooldown):
 			render(translate(requestLanguage(r), "A verification code was just sent. Check your email or wait a minute before requesting another."), "")
 		case errors.Is(err, errEnrollLimited):
-			_, _ = s.store.RecordAuditIfAbsent(r.Context(), "login.mfa_rate_limited", account.ID, s.rateKey("ip", clientIP(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
+			_, _ = s.store.RecordAuditIfAbsent(r.Context(), "login.mfa_rate_limited", account.ID, s.rateKey("ip", clientSource(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
 			render(translate(requestLanguage(r), "Too many verification emails sent. Wait a few minutes and try again."), "")
 		case err != nil:
 			logUnlessCancelled("mfa email resend", err)
@@ -508,7 +508,7 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	left, err := s.store.RecordTransactionAttempt(r.Context(), tr.ID)
 	if errors.Is(err, store.ErrTooManyAttempts) {
-		_ = s.store.RecordAudit(r.Context(), "login.mfa_locked", account.ID, s.rateKey("ip", clientIP(r)), now.Unix())
+		_ = s.store.RecordAudit(r.Context(), "login.mfa_locked", account.ID, s.rateKey("ip", clientSource(r)), now.Unix())
 		s.restartLogin(w, r, tr, errMFALocked)
 		return
 	}
@@ -799,7 +799,7 @@ func (s *Server) handleLoginEnroll(w http.ResponseWriter, r *http.Request) {
 	render := func(errText string) {
 		view, err := s.enrollmentView(r, account, now)
 		if errors.Is(err, errEnrollLimited) {
-			_, _ = s.store.RecordAuditIfAbsent(r.Context(), "mfa.enroll_rate_limited", account.ID, s.rateKey("ip", clientIP(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
+			_, _ = s.store.RecordAuditIfAbsent(r.Context(), "mfa.enroll_rate_limited", account.ID, s.rateKey("ip", clientSource(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
 			s.restartLogin(w, r, tr, errMFALocked)
 			return
 		}
@@ -836,7 +836,7 @@ func (s *Server) handleLoginEnroll(w http.ResponseWriter, r *http.Request) {
 		if canEmail && method == "email" {
 			err := s.sendMFAEmailChallenge(r, account, store.EmailPurposeEnroll, tr.ID, enrollTTL, false, now)
 			if errors.Is(err, errEnrollLimited) {
-				_, _ = s.store.RecordAuditIfAbsent(r.Context(), "mfa.enroll_rate_limited", account.ID, s.rateKey("ip", clientIP(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
+				_, _ = s.store.RecordAuditIfAbsent(r.Context(), "mfa.enroll_rate_limited", account.ID, s.rateKey("ip", clientSource(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
 				s.restartLogin(w, r, tr, errMFALocked)
 				return
 			}
@@ -880,7 +880,7 @@ func (s *Server) handleLoginEnroll(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, store.ErrEmailCooldown):
 			renderEmail(translate(requestLanguage(r), "A verification code was just sent. Check your email or wait a minute before requesting another."), "")
 		case errors.Is(err, errEnrollLimited):
-			_, _ = s.store.RecordAuditIfAbsent(r.Context(), "mfa.enroll_rate_limited", account.ID, s.rateKey("ip", clientIP(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
+			_, _ = s.store.RecordAuditIfAbsent(r.Context(), "mfa.enroll_rate_limited", account.ID, s.rateKey("ip", clientSource(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
 			s.restartLogin(w, r, tr, errMFALocked)
 		case err != nil:
 			logUnlessCancelled("mfa email enroll send", err)
@@ -973,7 +973,7 @@ func (s *Server) handleLoginEnroll(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.SettleLoginAttemptSuccess(r.Context(), ids[0], ids[1])
 		s.setSessionCookies(w, raw, csrfNew, absolute)
 		s.clearLoginTxCookie(w)
-		_ = s.store.RecordAudit(r.Context(), "login.succeeded", account.ID, s.rateKey("ip", clientIP(r)), now.Unix())
+		_ = s.store.RecordAudit(r.Context(), "login.succeeded", account.ID, s.rateKey("ip", clientSource(r)), now.Unix())
 		s.notify(account.Email, translate(requestLanguage(r), "Two-factor sign-in turned on"), translate(requestLanguage(r), "Email verification codes were turned on for your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
 		http.Redirect(w, r, s.loginTxDest(tr), http.StatusSeeOther)
 		return
@@ -1018,7 +1018,7 @@ func (s *Server) handleLoginEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setSessionCookies(w, raw, csrfNew, absolute)
 	s.clearLoginTxCookie(w)
-	_ = s.store.RecordAudit(r.Context(), "login.succeeded", account.ID, s.rateKey("ip", clientIP(r)), now.Unix())
+	_ = s.store.RecordAudit(r.Context(), "login.succeeded", account.ID, s.rateKey("ip", clientSource(r)), now.Unix())
 	s.notify(account.Email, translate(requestLanguage(r), "Two-factor sign-in turned on"), translate(requestLanguage(r), "An authenticator app was set up on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
 	s.renderRecoveryCodes(w, codes, s.loginTxDest(tr), translate(requestLanguage(r), "Authenticator set up"))
 }
@@ -1270,7 +1270,7 @@ func (s *Server) handleAccountSecurity(w http.ResponseWriter, r *http.Request) {
 	case "start":
 		view, err := s.enrollmentView(r, account, now)
 		if errors.Is(err, errEnrollLimited) {
-			_, _ = s.store.RecordAuditIfAbsent(r.Context(), "mfa.enroll_rate_limited", account.ID, s.rateKey("ip", clientIP(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
+			_, _ = s.store.RecordAuditIfAbsent(r.Context(), "mfa.enroll_rate_limited", account.ID, s.rateKey("ip", clientSource(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
 			renderPage("", translate(requestLanguage(r), "Too many set-up attempts. Wait a few minutes and try again."))
 			return
 		}
@@ -1294,7 +1294,7 @@ func (s *Server) handleAccountSecurity(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, store.ErrEmailCooldown):
 			renderEmailEnroll(translate(requestLanguage(r), "A verification code was just sent. Check your email or wait a minute before requesting another."), "")
 		case errors.Is(err, errEnrollLimited):
-			_, _ = s.store.RecordAuditIfAbsent(r.Context(), "mfa.enroll_rate_limited", account.ID, s.rateKey("ip", clientIP(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
+			_, _ = s.store.RecordAuditIfAbsent(r.Context(), "mfa.enroll_rate_limited", account.ID, s.rateKey("ip", clientSource(r)), now.Unix(), now.Add(-passwordRateWindow).Unix())
 			renderPage("", translate(requestLanguage(r), "Too many set-up attempts. Wait a few minutes and try again."))
 		case err != nil:
 			logUnlessCancelled("mfa email enroll", err)
@@ -1545,7 +1545,7 @@ func (s *Server) handleAccountSecurityVerify(w http.ResponseWriter, r *http.Requ
 		}
 		return
 	}
-	ipKey := s.rateKey("ip", clientIP(r))
+	ipKey := s.rateKey("ip", clientSource(r))
 	verified, valid, err := s.authenticatePassword(r.Context(), account.NormalizedEmail, r.FormValue("password"), ipKey, now, "reauth", false)
 	if err != nil || !valid || verified.ID != account.ID {
 		if err != nil {
@@ -1652,7 +1652,7 @@ func (s *Server) changePasswordUnderTransaction(w http.ResponseWriter, r *http.R
 	}
 	current, next, confirm := r.FormValue("current_password"), r.FormValue("new_password"), r.FormValue("confirm_password")
 	now := time.Now()
-	ipRateKey := s.rateKey("ip", clientIP(r))
+	ipRateKey := s.rateKey("ip", clientSource(r))
 	verified, valid, authErr := s.authenticatePassword(r.Context(), account.NormalizedEmail, current, ipRateKey, now, "password_change", false)
 	if authErr != nil || !valid || verified.ID != account.ID {
 		if authErr != nil {

@@ -211,12 +211,14 @@ var pendingFields = map[string][]string{
 	"disable-app":      {"app"},
 	"enable-app":       {"app"},
 	"rename-team":      {"from", "to"},
-	"batch":            {"op", "emails"},
+	"set-team":         {"email", "team"},
+	"batch":            {"op", "emails", "team"},
 }
 
-// batchGated names the batch operations that are sensitive (team tags are
-// not), with how the popups describe them.
+// batchGated names the batch operations that are sensitive, which is every
+// one of them, with how the popups describe them.
 var batchGated = map[string]string{
+	"team":          "changing teams",
 	"signout":       "signing accounts out everywhere",
 	"require-mfa":   "changing two-factor requirements",
 	"unrequire-mfa": "changing two-factor requirements",
@@ -360,6 +362,21 @@ func (s *Server) describeChange(r *http.Request, p *pendingChange) {
 			// refused rather than applied (adminRenameTeam).
 			p.Fields = append(p.Fields, pendingField{"expect_to", preview.To}, pendingField{"expect_merge", strconv.FormatBool(preview.Merged)})
 		}
+	case "set-team":
+		team := strings.TrimSpace(v.Get("team"))
+		current := ""
+		if target, err := s.store.PasswordAccountByEmail(ctx, email); err == nil {
+			current = target.Team
+		}
+		switch {
+		case team != "":
+			p.Question = fmt.Sprintf(translate(requestLanguage(r), "Put %s on team %s?"), email, team)
+		case current != "":
+			p.Question = fmt.Sprintf(translate(requestLanguage(r), "Remove %s from team %s?"), email, current)
+		default:
+			p.Question = fmt.Sprintf(translate(requestLanguage(r), "Remove %s from their team?"), email)
+		}
+		p.Detail = s.describeTeamSync(r)
 	case "batch":
 		emails := v["emails"]
 		list := strings.Join(emails, ", ")
@@ -367,6 +384,16 @@ func (s *Server) describeChange(r *http.Request, p *pendingChange) {
 			list = translate(requestLanguage(r), "{0} and {1} more", strings.Join(emails[:5], ", "), len(emails)-5)
 		}
 		switch v.Get("op") {
+		case "team":
+			if team := strings.TrimSpace(v.Get("team")); team != "" {
+				p.Question = fmt.Sprintf(translate(requestLanguage(r), "Put %s on team %s?"), plural(len(emails), "account", requestLanguage(r)), team)
+			} else {
+				p.Question = fmt.Sprintf(translate(requestLanguage(r), "Remove %s from their team?"), plural(len(emails), "account", requestLanguage(r)))
+			}
+			p.Detail = list + "."
+			if synced := s.describeTeamSync(r); synced != "" {
+				p.Detail += " " + synced
+			}
 		case "signout":
 			p.Question = fmt.Sprintf(translate(requestLanguage(r), "Sign %s out of every app and device?"), plural(len(emails), "account", requestLanguage(r)))
 			p.Detail = list + "."
@@ -381,6 +408,15 @@ func (s *Server) describeChange(r *http.Request, p *pendingChange) {
 	if p.Question == "" {
 		p.Question = translate(requestLanguage(r), "Make this change?")
 	}
+}
+
+// describeTeamSync is a team change's confirm detail: what it does beyond
+// Auth, which is nothing unless team sync sends teams to Fleet.
+func (s *Server) describeTeamSync(r *http.Request) string {
+	if synced, _ := s.store.ApplicationTeamSync(r.Context(), store.FleetApplicationID); synced {
+		return translate(requestLanguage(r), "Fleet gets the change too, so what is shared with them there by team changes with it.")
+	}
+	return ""
 }
 
 // describeAccess spells out an Access save: the applications after it
@@ -500,8 +536,9 @@ func addUserDraftFromForm(r *http.Request) *addUserDraft {
 // the acting administrator's own authenticator code, entered within the
 // re-verification window: a stolen admin browser session must not be enough
 // to disable accounts, reset passwords, create an account, grant
-// applications or change who is an administrator. Team
-// tags are the one console write that is not gated.
+// applications, change who is an administrator, or move someone between
+// teams (team membership decides what is shared with them in team-synced
+// applications such as Fleet).
 var sensitiveActions = map[string]string{
 	"create":           "creating an account",
 	"set-access":       "changing application access or administrator status",
@@ -517,6 +554,7 @@ var sensitiveActions = map[string]string{
 	"disable-app":      "disabling an application",
 	"enable-app":       "enabling an application",
 	"rename-team":      "renaming a team",
+	"set-team":         "changing someone's team",
 }
 
 // adminRenameTeam renames a team on every account (store.RenameTeam). Where
@@ -704,7 +742,7 @@ func (s *Server) adminAction(r *http.Request, identity *passwordIdentity) adminR
 	action := r.FormValue("action")
 	tab := r.FormValue("tab")
 	res := adminResult{Tab: tab}
-	ipHash := s.rateKey("ip", clientIP(r))
+	ipHash := s.rateKey("ip", clientSource(r))
 	// Sensitive actions (see sensitiveActions) need the administrator's own
 	// second-factor code (authenticator app or email) entered within the
 	// re-verification window: a sign-in that used the code counts, a
@@ -1220,7 +1258,10 @@ func (s *Server) adminAction(r *http.Request, identity *passwordIdentity) adminR
 			res.Error = translate(requestLanguage(r), "Team must be at most 64 bytes (64 plain letters) with no control characters.")
 			return res
 		}
-		before, after, err := s.store.ChangeAccountTeam(ctx, target.Email, team, now.Unix())
+		before, after, err := s.store.ChangeAccountTeamBy(ctx, target.Email, team, actor.ID, proof, now.Unix())
+		if errors.Is(err, store.ErrActorNotFresh) {
+			return needVerify()
+		}
 		if err != nil {
 			return res.failed("set team", err)
 		}
@@ -1395,8 +1436,8 @@ func (s *Server) adminStepUp(r *http.Request, identity *passwordIdentity, res ad
 // adminBatch applies one operation to every selected account: a team tag,
 // sign out everywhere, or requiring (or no longer requiring) two-factor
 // sign-in. Each account is its own store transaction; the notice reports
-// what was done and what was skipped and why. Sign-out and the two-factor
-// requirement are sensitive actions (gate); tagging is not.
+// what was done and what was skipped and why. Every operation is a
+// sensitive action (gate).
 func (s *Server) adminBatch(r *http.Request, actor store.Account, res adminResult, gate func(string) (adminResult, bool), proof *store.ActorProof, audit func(event, targetID, appID string), now time.Time) adminResult {
 	ctx := r.Context()
 	res.Tab = adminAccountsTab
@@ -1411,20 +1452,20 @@ func (s *Server) adminBatch(r *http.Request, actor store.Account, res adminResul
 	}
 	op := r.FormValue("op")
 	var team string
-	switch op {
-	case "team":
+	gatedWhat, gated := batchGated[op]
+	if !gated {
+		res.Status = http.StatusBadRequest
+		return res
+	}
+	if op == "team" {
 		var err error
 		if team, err = store.NormalizeTeam(r.FormValue("team")); err != nil {
 			res.Error = translate(requestLanguage(r), "Team must be at most 64 bytes (64 plain letters) with no control characters.")
 			return res
 		}
-	case "signout", "require-mfa", "unrequire-mfa":
-		if r, ok := gate(batchGated[op]); !ok {
-			return r
-		}
-	default:
-		res.Status = http.StatusBadRequest
-		return res
+	}
+	if r, ok := gate(gatedWhat); !ok {
+		return r
 	}
 	policy := s.mfaPolicy(r)
 	var done, skipped []string
@@ -1459,7 +1500,10 @@ func (s *Server) adminBatch(r *http.Request, actor store.Account, res adminResul
 		}
 		switch op {
 		case "team":
-			before, after, err := s.store.ChangeAccountTeam(ctx, target.Email, team, now.Unix())
+			before, after, err := s.store.ChangeAccountTeamBy(ctx, target.Email, team, actor.ID, proof, now.Unix())
+			if errors.Is(err, store.ErrActorNotFresh) {
+				return expired()
+			}
 			if err != nil {
 				return stopped(target.Email, "team", err)
 			}
