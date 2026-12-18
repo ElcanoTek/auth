@@ -1249,7 +1249,7 @@ func (s *Server) adminAction(r *http.Request, identity *passwordIdentity) adminR
 			return res.failed("reset mfa", err)
 		}
 		audit("admin.mfa_reset", target.ID, "")
-		s.notify(target.Email, translate(requestLanguage(r), "Two-factor sign-in was reset on your account"),
+		s.notify(target.Email, requestLanguage(r), translate(requestLanguage(r), "Two-factor sign-in was reset on your account"),
 			translate(requestLanguage(r), "An administrator reset the authenticator on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account. You were signed out everywhere and will set up a new authenticator at your next sign-in. If you did not expect this, contact your administrator."))
 		res.Notice = fmt.Sprintf(translate(requestLanguage(r), "Reset two-factor for %s and signed them out everywhere. They set up a new authenticator at their next sign-in."), target.Email)
 	case "set-team":

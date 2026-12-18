@@ -603,7 +603,7 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.SettleLoginAttemptSuccess(r.Context(), ids[0], ids[1])
 	if proof.Kind == store.ProofRecovery {
 		_ = s.store.RecordAudit(r.Context(), "login.recovery_code_used", account.ID, ipKey, now.Unix())
-		s.notify(account.Email, translate(requestLanguage(r), "A recovery code was used to sign in"), translate(requestLanguage(r), "A recovery code signed in to your ")+s.cfg.BrandName+translate(requestLanguage(r), " account. If this was not you, contact your administrator; if you lost your authenticator, set up a new one from Security."))
+		s.notify(account.Email, requestLanguage(r), translate(requestLanguage(r), "A recovery code was used to sign in"), translate(requestLanguage(r), "A recovery code signed in to your ")+s.cfg.BrandName+translate(requestLanguage(r), " account. If this was not you, contact your administrator; if you lost your authenticator, set up a new one from Security."))
 	}
 	if next != "" {
 		http.Redirect(w, r, stagePath(next), http.StatusSeeOther)
@@ -974,7 +974,7 @@ func (s *Server) handleLoginEnroll(w http.ResponseWriter, r *http.Request) {
 		s.setSessionCookies(w, raw, csrfNew, absolute)
 		s.clearLoginTxCookie(w)
 		_ = s.store.RecordAudit(r.Context(), "login.succeeded", account.ID, s.rateKey("ip", clientSource(r)), now.Unix())
-		s.notify(account.Email, translate(requestLanguage(r), "Two-factor sign-in turned on"), translate(requestLanguage(r), "Email verification codes were turned on for your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
+		s.notify(account.Email, requestLanguage(r), translate(requestLanguage(r), "Two-factor sign-in turned on"), translate(requestLanguage(r), "Email verification codes were turned on for your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
 		http.Redirect(w, r, s.loginTxDest(tr), http.StatusSeeOther)
 		return
 	}
@@ -1019,7 +1019,7 @@ func (s *Server) handleLoginEnroll(w http.ResponseWriter, r *http.Request) {
 	s.setSessionCookies(w, raw, csrfNew, absolute)
 	s.clearLoginTxCookie(w)
 	_ = s.store.RecordAudit(r.Context(), "login.succeeded", account.ID, s.rateKey("ip", clientSource(r)), now.Unix())
-	s.notify(account.Email, translate(requestLanguage(r), "Two-factor sign-in turned on"), translate(requestLanguage(r), "An authenticator app was set up on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
+	s.notify(account.Email, requestLanguage(r), translate(requestLanguage(r), "Two-factor sign-in turned on"), translate(requestLanguage(r), "An authenticator app was set up on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
 	s.renderRecoveryCodes(w, codes, s.loginTxDest(tr), translate(requestLanguage(r), "Authenticator set up"))
 }
 
@@ -1152,20 +1152,20 @@ func (s *Server) reauthWindow() time.Duration {
 // never blocks the change, and the message never carries codes or secrets.
 // Password-mode boxes usually have no driver, in which case nothing is sent
 // and the audit log remains the record.
-func (s *Server) notify(to, subject, body string) {
+func (s *Server) notify(to, lang, subject, body string) {
 	if s.sender == nil || s.cfg.EmailDriver == "" || s.cfg.EmailDriver == "stdout" {
 		return
 	}
 	s.sends.Add(1)
-	go func(to, subject, text string) {
+	go func(to, lang, subject, text string) {
 		defer s.sends.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		html := "<!doctype html><html><body style=\"font:16px/1.5 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#1a1a1a;padding:24px\"><p>" + template.HTMLEscapeString(text) + "</p></body></html>"
+		html := renderNoticeEmailHTML(text, lang)
 		if err := s.sender.Send(ctx, to, subject, text, html); err != nil {
 			log.Printf("send security notice failed (tenant=%s): %s", emailTenant(to), redactedError(err))
 		}
-	}(to, subject, body)
+	}(to, lang, subject, body)
 }
 
 var securityActions = map[string]bool{"start": true, "confirm": true, "start_email": true, "confirm_email": true, "resend_email": true, "regenerate": true, "disable": true}
@@ -1350,9 +1350,9 @@ func (s *Server) handleAccountSecurity(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.store.SettleLoginAttemptSuccess(r.Context(), ids[0], ids[1])
 		if account.MFAEnrolled {
-			s.notify(account.Email, translate(requestLanguage(r), "Authenticator replaced"), translate(requestLanguage(r), "Email verification codes replaced the previous two-factor method on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
+			s.notify(account.Email, requestLanguage(r), translate(requestLanguage(r), "Authenticator replaced"), translate(requestLanguage(r), "Email verification codes replaced the previous two-factor method on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
 		} else {
-			s.notify(account.Email, translate(requestLanguage(r), "Two-factor sign-in turned on"), translate(requestLanguage(r), "Email verification codes were turned on for your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
+			s.notify(account.Email, requestLanguage(r), translate(requestLanguage(r), "Two-factor sign-in turned on"), translate(requestLanguage(r), "Email verification codes were turned on for your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
 		}
 		dest := returnTo
 		if dest == "" {
@@ -1410,9 +1410,9 @@ func (s *Server) handleAccountSecurity(w http.ResponseWriter, r *http.Request) {
 		title := translate(requestLanguage(r), "Authenticator set up")
 		if account.MFAEnrolled {
 			title = translate(requestLanguage(r), "Authenticator replaced")
-			s.notify(account.Email, translate(requestLanguage(r), "Authenticator replaced"), translate(requestLanguage(r), "The authenticator app on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account was replaced and every other session was signed out. If this was not you, contact your administrator."))
+			s.notify(account.Email, requestLanguage(r), translate(requestLanguage(r), "Authenticator replaced"), translate(requestLanguage(r), "The authenticator app on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account was replaced and every other session was signed out. If this was not you, contact your administrator."))
 		} else {
-			s.notify(account.Email, translate(requestLanguage(r), "Two-factor sign-in turned on"), translate(requestLanguage(r), "An authenticator app was set up on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
+			s.notify(account.Email, requestLanguage(r), translate(requestLanguage(r), "Two-factor sign-in turned on"), translate(requestLanguage(r), "An authenticator app was set up on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
 		}
 		s.renderRecoveryCodes(w, codes, dest, title)
 	case "regenerate":
@@ -1437,7 +1437,7 @@ func (s *Server) handleAccountSecurity(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, translate(requestLanguage(r), "something went wrong"), http.StatusInternalServerError)
 			return
 		}
-		s.notify(account.Email, translate(requestLanguage(r), "New recovery codes"), translate(requestLanguage(r), "New recovery codes were generated for your ")+s.cfg.BrandName+translate(requestLanguage(r), " account; the old ones no longer work. If this was not you, contact your administrator."))
+		s.notify(account.Email, requestLanguage(r), translate(requestLanguage(r), "New recovery codes"), translate(requestLanguage(r), "New recovery codes were generated for your ")+s.cfg.BrandName+translate(requestLanguage(r), " account; the old ones no longer work. If this was not you, contact your administrator."))
 		s.renderRecoveryCodes(w, codes, "/account/security", translate(requestLanguage(r), "New recovery codes"))
 	case "disable":
 		err := s.store.DisableAuthenticator(r.Context(), account.ID, identity.Session.TokenHash, now.Unix())
@@ -1453,7 +1453,7 @@ func (s *Server) handleAccountSecurity(w http.ResponseWriter, r *http.Request) {
 			logUnlessCancelled("disable authenticator", err)
 			http.Error(w, translate(requestLanguage(r), "something went wrong"), http.StatusInternalServerError)
 		default:
-			s.notify(account.Email, translate(requestLanguage(r), "Two-factor sign-in turned off"), translate(requestLanguage(r), "Two-factor sign-in was turned off on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
+			s.notify(account.Email, requestLanguage(r), translate(requestLanguage(r), "Two-factor sign-in turned off"), translate(requestLanguage(r), "Two-factor sign-in was turned off on your ")+s.cfg.BrandName+translate(requestLanguage(r), " account and every other session was signed out. If this was not you, contact your administrator."))
 			http.Redirect(w, r, "/account/security?off=1", http.StatusSeeOther)
 		}
 	}

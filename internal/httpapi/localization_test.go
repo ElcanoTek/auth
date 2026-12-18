@@ -391,11 +391,20 @@ func TestTextDirectionForRTLAndLTRPagesAndEmails(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Language") != tt.wantLang || !strings.Contains(string(body), wantTag) {
 			t.Fatalf("lang=%s: got status=%d Content-Language=%q, want %s", tt.query, resp.StatusCode, resp.Header.Get("Content-Language"), wantTag)
 		}
-		if email := renderHTMLEmail("Example", "https://auth.example/link", "123456", 15*time.Minute, tt.query); !strings.Contains(email, wantTag) {
-			t.Fatalf("lang=%s: HTML sign-in email missing %s", tt.query, wantTag)
+		wantAlign := "left"
+		if tt.wantDir == "rtl" {
+			wantAlign = "right"
 		}
-		if email := renderMFAEmailHTML("Example", "123456", 10*time.Minute, tt.query); !strings.Contains(email, wantTag) {
-			t.Fatalf("lang=%s: HTML MFA email missing %s", tt.query, wantTag)
+		wantWrapper := `<div dir="` + tt.wantDir + `" style="direction:` + tt.wantDir + `;text-align:` + wantAlign + `">`
+		wantCode := `text-align:` + wantAlign + `"><span dir="ltr" style="direction:ltr;unicode-bidi:isolate">123456</span></p>`
+		if email := renderHTMLEmail("Example", "https://auth.example/link", "123456", 15*time.Minute, tt.query); !strings.Contains(email, wantTag) || !strings.Contains(email, wantWrapper) || !strings.Contains(email, wantCode) {
+			t.Fatalf("lang=%s: HTML sign-in email missing expected direction/alignment markup: %s", tt.query, email)
+		}
+		if email := renderMFAEmailHTML("Example", "123456", 10*time.Minute, tt.query); !strings.Contains(email, wantTag) || !strings.Contains(email, wantWrapper) || !strings.Contains(email, wantCode) {
+			t.Fatalf("lang=%s: HTML MFA email missing expected direction/alignment markup: %s", tt.query, email)
+		}
+		if email := renderNoticeEmailHTML("Security notice", tt.query); !strings.Contains(email, wantTag) || !strings.Contains(email, wantWrapper) {
+			t.Fatalf("lang=%s: HTML security notice email missing expected direction/alignment markup: %s", tt.query, email)
 		}
 	}
 }
