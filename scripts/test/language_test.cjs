@@ -44,7 +44,7 @@ test('OIDC uses first supported regional language before storage', () => {
   assert.equal(result.redirect, null); assert.equal(result.saved, 'es');
 });
 test('new supported languages are recognized from OIDC and saved preferences', () => {
-  for (const [input, want] of [['de-AT', 'de'], ['fr-CA', 'fr'], ['it-IT', 'it'], ['hi-IN', 'hi'], ['bn-BD', 'bn'], ['uk-UA', 'uk'], ['zh-CN', 'zh'], ['ja-JP', 'ja'], ['ko-KR', 'ko'], ['ru-RU', 'ru'], ['ar-EG', 'ar'], ['he-IL', 'he'], ['iw-IL', 'he']]) {
+  for (const [input, want] of [['de-AT', 'de'], ['fr-CA', 'fr'], ['it-IT', 'it'], ['hi-IN', 'hi'], ['bn-BD', 'bn'], ['uk-UA', 'uk'], ['zh-CN', 'zh'], ['ja-JP', 'ja'], ['ko-KR', 'ko'], ['ru-RU', 'ru'], ['ar-EG', 'ar'], ['he-IL', 'he'], ['iw-IL', 'he'], ['pl-PL', 'pl'], ['nl-NL', 'nl'], ['tr-TR', 'tr']]) {
     const result = run({ query: 'ui_locales=sv+' + input, lang: 'en', saved: 'pt' });
     assert.equal(result.redirect.searchParams.get('lang'), want);
   }
@@ -54,6 +54,9 @@ test('document direction is set to rtl for Arabic and Hebrew and ltr otherwise',
   assert.equal(run({ lang: 'he' }).dir, 'rtl');
   assert.equal(run({ lang: 'iw' }).dir, 'rtl');
   assert.equal(run({ lang: 'ru' }).dir, 'ltr');
+  assert.equal(run({ lang: 'pl' }).dir, 'ltr');
+  assert.equal(run({ lang: 'nl' }).dir, 'ltr');
+  assert.equal(run({ lang: 'tr' }).dir, 'ltr');
   assert.equal(run({ lang: 'en' }).dir, 'ltr');
 });
 test('browser fallback and blocked storage do not reload', () => {

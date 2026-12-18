@@ -138,7 +138,8 @@ should too.
 Auth serves English (`en`), Spanish (`es`), Portuguese (`pt`), German (`de`),
 French (`fr`), Italian (`it`), Hindi (`hi`), Bengali (`bn`), Ukrainian (`uk`),
 Simplified Chinese (`zh`), Japanese (`ja`), Korean (`ko`), Russian (`ru`),
-Arabic (`ar`, RTL) and Hebrew (`he`, RTL; legacy `iw` normalizes to `he`).
+Arabic (`ar`, RTL), Hebrew (`he`, RTL; legacy `iw` normalizes to `he`),
+Polish (`pl`), Dutch (`nl`) and Turkish (`tr`).
 Pass the application's current language as `ui_locales=es` on `/authorize`; space-separated
 OIDC preferences and regional tags such as `es-MX` and `pt-BR` are accepted.
 `?lang=pt` is the explicit override, followed by `ui_locales`, a saved choice,
@@ -154,7 +155,8 @@ with one-time passwords or recovery codes are never reloaded to change language.
 
 Pass a supported language (such as `lang=en`, `lang=es`, `lang=pt`, `lang=de`,
 `lang=fr`, `lang=it`, `lang=hi`, `lang=bn`, `lang=uk`, `lang=zh`, `lang=ja`,
-`lang=ko`, `lang=ru`, `lang=ar` or `lang=he`) when handing the browser to
+`lang=ko`, `lang=ru`, `lang=ar`, `lang=he`, `lang=pl`, `lang=nl` or `lang=tr`)
+when handing the browser to
 `GET /logout?client_id=<your id>`. Auth retains the normalized preference in
 its local `/?notice=signed_out&lang=…` landing, so the notice keeps its language
 even when browser storage is unavailable. Auth's own sign-out forms do the same.

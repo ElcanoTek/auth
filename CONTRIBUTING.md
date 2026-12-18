@@ -41,7 +41,7 @@ manually with `sudo`.
 ## Interface translations
 
 English source messages live next to the UI; translations are embedded from
-`internal/httpapi/locales/{es,pt,de,fr,it,hi,bn,uk,zh,ja,ko,ru,ar,he}.json`. Use `tr` in templates
+`internal/httpapi/locales/{es,pt,de,fr,it,hi,bn,uk,zh,ja,ko,ru,ar,he,pl,nl,tr}.json`. Use `tr` in templates
 and `translate` for Go presentation messages. Keep a whole sentence together,
 use numbered `{0}` placeholders, and provide singular and plural sentences where
 the count changes the wording. Never translate user data, protocol values or

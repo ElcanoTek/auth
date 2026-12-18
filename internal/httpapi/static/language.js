@@ -3,7 +3,7 @@
   function normalize(value) {
     var base = (value || '').trim().toLowerCase().split('-')[0];
     if (base === 'iw') return 'he';
-    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk', 'zh', 'ja', 'ko', 'ru', 'ar', 'he'].indexOf(base) >= 0 ? base : '';
+    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk', 'zh', 'ja', 'ko', 'ru', 'ar', 'he', 'pl', 'nl', 'tr'].indexOf(base) >= 0 ? base : '';
   }
   function textDir(lang) {
     return lang === 'ar' || lang === 'he' ? 'rtl' : 'ltr';
