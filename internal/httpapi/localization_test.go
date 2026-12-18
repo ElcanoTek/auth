@@ -40,6 +40,10 @@ func TestLanguagePreferencePrecedence(t *testing.T) {
 		{"Chinese regional", "lang=zh-CN", "", "", "zh"},
 		{"Japanese OIDC", "ui_locales=sv+ja-JP+en", "en", "en", "ja"},
 		{"Korean browser", "", "", "ko-KR,en;q=0.5", "ko"},
+		{"Russian regional", "lang=ru-RU", "", "", "ru"},
+		{"Arabic OIDC", "ui_locales=sv+ar-SA+en", "en", "en", "ar"},
+		{"Hebrew browser", "", "", "he-IL,en;q=0.5", "he"},
+		{"Legacy Hebrew query", "lang=iw-IL", "", "", "he"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -118,8 +122,9 @@ func TestLocalizedSignInAccountAdminAndRecovery(t *testing.T) {
 			grantAccess(t, st, "alice@example.com", "fleet")
 			b := newBrowser(t, ts)
 			resp, page := b.get("/?lang=" + lang)
-			if resp.Header.Get("Content-Language") != lang || !strings.Contains(page, `<html lang="`+lang+`"`) {
-				t.Fatalf("wrong page language: %s", page)
+			wantHTML := `<html lang="` + lang + `" dir="` + textDir(lang) + `"`
+			if resp.Header.Get("Content-Language") != lang || !strings.Contains(page, wantHTML) {
+				t.Fatalf("wrong page language or dir: %s", page)
 			}
 			cookie := b.cookies["elcano_language"]
 			if cookie == nil || cookie.Domain != "" || cookie.Path != "/" || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteLaxMode {
@@ -311,6 +316,14 @@ func TestLocalizedDatesAndCountsLeaveOpaqueValuesUntouched(t *testing.T) {
 			t.Fatalf("%s: %s", lang, got)
 		}
 	}
+	for _, lang := range []string{"ru", "he"} {
+		if got := displayDate(date, lang, false); got != "11.11.2026" {
+			t.Fatalf("%s: %s", lang, got)
+		}
+	}
+	if got := displayDate(date, "ar", true); got != "11/11/2026 22:45" {
+		t.Fatal(got)
+	}
 	for _, test := range []struct {
 		value          any
 		language, want string
@@ -319,6 +332,7 @@ func TestLocalizedDatesAndCountsLeaveOpaqueValuesUntouched(t *testing.T) {
 		{12345, "de", "12.345"}, {12345, "fr", "12\u00a0345"}, {12345, "it", "12.345"},
 		{12345, "hi", "12,345"}, {12345, "bn", "12,345"}, {12345, "uk", "12\u00a0345"},
 		{12345, "zh", "12,345"}, {12345, "ja", "12,345"}, {12345, "ko", "12,345"},
+		{12345, "ru", "12\u00a0345"}, {12345, "ar", "12,345"}, {12345, "he", "12,345"},
 		{1234, "es", "1234"}, {-12345, "pt", "-12\u00a0345"}, {"123456", "es", "123456"},
 	} {
 		if got := displayNumber(test.value, test.language); got != test.want {
@@ -349,6 +363,29 @@ func TestChangingLanguagePreservesPendingSecurityAction(t *testing.T) {
 		destination, _ := url.Parse(resp.Header.Get("Location"))
 		if destination.Path != "/account/security" || destination.Query().Get("action") != action {
 			t.Fatalf("pending action abandoned: %s", destination)
+		}
+	}
+}
+
+func TestTextDirectionForRTLAndLTRPagesAndEmails(t *testing.T) {
+	ts, _, _, _ := newPasswordTestServer(t, false)
+	for _, tt := range []struct{ query, wantLang, wantDir string }{
+		{"en", "en", "ltr"},
+		{"ru-RU", "ru", "ltr"},
+		{"ar", "ar", "rtl"},
+		{"he-IL", "he", "rtl"},
+		{"iw-IL", "he", "rtl"},
+	} {
+		resp, body := get(t, ts.URL+"/?lang="+tt.query)
+		wantTag := `<html lang="` + tt.wantLang + `" dir="` + tt.wantDir + `"`
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Language") != tt.wantLang || !strings.Contains(string(body), wantTag) {
+			t.Fatalf("lang=%s: got status=%d Content-Language=%q, want %s", tt.query, resp.StatusCode, resp.Header.Get("Content-Language"), wantTag)
+		}
+		if email := renderHTMLEmail("Example", "https://auth.example/link", "123456", 15*time.Minute, tt.query); !strings.Contains(email, wantTag) {
+			t.Fatalf("lang=%s: HTML sign-in email missing %s", tt.query, wantTag)
+		}
+		if email := renderMFAEmailHTML("Example", "123456", 10*time.Minute, tt.query); !strings.Contains(email, wantTag) {
+			t.Fatalf("lang=%s: HTML MFA email missing %s", tt.query, wantTag)
 		}
 	}
 }

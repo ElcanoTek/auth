@@ -6,8 +6,8 @@ const vm = require('node:vm');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../../internal/httpapi/static/language.js'), 'utf8');
 function run({ query = '', lang = 'en', saved = '', post = false, blocked = false, theme = false } = {}) {
-  const result = { saved, redirect: null, submit: null };
-  const root = { lang, dataset: { languageSync: String(!post), theme: 'light' } };
+  const result = { saved, redirect: null, submit: null, dir: null };
+  const root = { lang, dir: '', dataset: { languageSync: String(!post), theme: 'light' } };
   const toggle = { dataset: { themeLabelLight: 'Modo claro', themeLabelDark: 'Modo oscuro' }, setAttribute: (name, value) => { result.label = value; } };
   result.dark = () => { root.dataset.theme = 'dark'; result.observer(); };
   const form = { elements: { lang: { value: 'pt' } }, addEventListener: (_, fn) => { result.submit = fn; } };
@@ -25,6 +25,7 @@ function run({ query = '', lang = 'en', saved = '', post = false, blocked = fals
       setItem: (key, value) => { if (blocked) throw Error('blocked'); assert.equal(key, 'elcano.language'); result.saved = value; },
     },
   });
+  result.dir = root.dir;
   return result;
 }
 test('saved regional preference wins over a browser-rendered language and preserves URL values', () => {
@@ -43,10 +44,17 @@ test('OIDC uses first supported regional language before storage', () => {
   assert.equal(result.redirect, null); assert.equal(result.saved, 'es');
 });
 test('new supported languages are recognized from OIDC and saved preferences', () => {
-  for (const [input, want] of [['de-AT', 'de'], ['fr-CA', 'fr'], ['it-IT', 'it'], ['hi-IN', 'hi'], ['bn-BD', 'bn'], ['uk-UA', 'uk'], ['zh-CN', 'zh'], ['ja-JP', 'ja'], ['ko-KR', 'ko']]) {
+  for (const [input, want] of [['de-AT', 'de'], ['fr-CA', 'fr'], ['it-IT', 'it'], ['hi-IN', 'hi'], ['bn-BD', 'bn'], ['uk-UA', 'uk'], ['zh-CN', 'zh'], ['ja-JP', 'ja'], ['ko-KR', 'ko'], ['ru-RU', 'ru'], ['ar-EG', 'ar'], ['he-IL', 'he'], ['iw-IL', 'he']]) {
     const result = run({ query: 'ui_locales=sv+' + input, lang: 'en', saved: 'pt' });
     assert.equal(result.redirect.searchParams.get('lang'), want);
   }
+});
+test('document direction is set to rtl for Arabic and Hebrew and ltr otherwise', () => {
+  assert.equal(run({ lang: 'ar' }).dir, 'rtl');
+  assert.equal(run({ lang: 'he' }).dir, 'rtl');
+  assert.equal(run({ lang: 'iw' }).dir, 'rtl');
+  assert.equal(run({ lang: 'ru' }).dir, 'ltr');
+  assert.equal(run({ lang: 'en' }).dir, 'ltr');
 });
 test('browser fallback and blocked storage do not reload', () => {
   assert.equal(run({ lang: 'pt' }).redirect, null);

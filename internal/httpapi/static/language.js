@@ -2,9 +2,16 @@
   'use strict';
   function normalize(value) {
     var base = (value || '').trim().toLowerCase().split('-')[0];
-    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk', 'zh', 'ja', 'ko'].indexOf(base) >= 0 ? base : '';
+    if (base === 'iw') return 'he';
+    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk', 'zh', 'ja', 'ko', 'ru', 'ar', 'he'].indexOf(base) >= 0 ? base : '';
+  }
+  function textDir(lang) {
+    return lang === 'ar' || lang === 'he' ? 'rtl' : 'ltr';
   }
   var page = document.documentElement;
+  if (page.lang) {
+    page.dir = textDir(normalize(page.lang) || page.lang);
+  }
   var url = new URL(window.location.href);
   var explicit = normalize(url.searchParams.get('lang'));
   var oidc = (url.searchParams.get('ui_locales') || '').split(/\s+/).map(normalize).filter(Boolean)[0];
