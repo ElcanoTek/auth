@@ -28,9 +28,15 @@ func TestLanguagePreferencePrecedence(t *testing.T) {
 		{"saved", "", "es", "pt-PT", "es"},
 		{"explicit English", "lang=en", "es", "pt", "en"},
 		{"query region", "lang=PT-br", "es", "en", "pt"},
-		{"unsupported query", "lang=de", "es", "pt", "es"},
-		{"OIDC list", "ui_locales=fr+es-ES+pt", "pt", "en", "es"},
+		{"unsupported query", "lang=ja", "es", "pt", "es"},
+		{"OIDC list", "ui_locales=ja+es-ES+pt", "pt", "en", "es"},
 		{"query before OIDC", "lang=pt&ui_locales=es", "es", "en", "pt"},
+		{"German regional", "lang=de-AT", "en", "en", "de"},
+		{"French OIDC", "ui_locales=ja+fr-CA+en", "en", "en", "fr"},
+		{"Italian browser", "", "", "it-CH,en;q=0.5", "it"},
+		{"Hindi regional", "lang=hi-IN", "", "", "hi"},
+		{"Bengali regional", "lang=bn-BD", "", "", "bn"},
+		{"Ukrainian regional", "lang=uk-UA", "", "", "uk"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -89,7 +95,7 @@ func TestStaticTemplateMessagesHaveTranslations(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			for _, lang := range []string{"es", "pt"} {
+			for _, lang := range translatedLanguages {
 				if _, ok := languageCatalogs[lang][source]; !ok {
 					t.Errorf("%s: %s missing %q", path, lang, source)
 				}
@@ -103,7 +109,7 @@ func TestStaticTemplateMessagesHaveTranslations(t *testing.T) {
 }
 
 func TestLocalizedSignInAccountAdminAndRecovery(t *testing.T) {
-	for _, lang := range []string{"es", "pt"} {
+	for _, lang := range translatedLanguages {
 		t.Run(lang, func(t *testing.T) {
 			ts, st, cfg, plain := adminFixture(t)
 			grantAccess(t, st, "alice@example.com", "fleet")
@@ -116,7 +122,7 @@ func TestLocalizedSignInAccountAdminAndRecovery(t *testing.T) {
 			if cookie == nil || cookie.Domain != "" || cookie.Path != "/" || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteLaxMode {
 				t.Fatalf("language cookie not host-only and protected: %#v", cookie)
 			}
-			if !strings.Contains(page, translate(lang, "Enter your work email and password.")) {
+			if !strings.Contains(html.UnescapeString(page), translate(lang, "Enter your work email and password.")) {
 				t.Fatal("login copy not localized")
 			}
 			resp, _ = b.login("alice@example.com", plain)
@@ -125,17 +131,17 @@ func TestLocalizedSignInAccountAdminAndRecovery(t *testing.T) {
 			}
 			for _, route := range []struct{ path, heading string }{{"/account", "Your apps"}, {"/admin", "Admin Portal"}, {"/account/security", "Security"}, {"/change-password", "Change password"}} {
 				resp, page = b.get(route.path)
-				if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Language") != lang || !strings.Contains(page, translate(lang, route.heading)) {
+				if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Language") != lang || !strings.Contains(html.UnescapeString(page), translate(lang, route.heading)) {
 					t.Fatalf("%s did not retain %s", route.path, lang)
 				}
 			}
 			resp, page = b.post("/account/security", url.Values{"action": {"start"}})
-			if resp.StatusCode != http.StatusOK || !strings.Contains(page, translate(lang, "Code from the app")) {
+			if resp.StatusCode != http.StatusOK || !strings.Contains(html.UnescapeString(page), translate(lang, "Code from the app")) {
 				t.Fatal("enrollment not localized")
 			}
 			secret := extractSecret(t, page)
 			resp, page = b.post("/account/security", url.Values{"action": {"confirm"}, "code": {codeFor(t, secret, time.Now())}})
-			if resp.StatusCode != http.StatusOK || !strings.Contains(page, translate(lang, "Authenticator set up")) {
+			if resp.StatusCode != http.StatusOK || !strings.Contains(html.UnescapeString(page), translate(lang, "Authenticator set up")) {
 				t.Fatalf("localized enrollment failed: %s", page)
 			}
 			if len(extractRecoveryCodes(t, page)) != 10 || strings.Contains(page, "data-language-choice") {
@@ -163,7 +169,7 @@ func TestLocalizedSignInAccountAdminAndRecovery(t *testing.T) {
 func TestLocalizedPublicPagesAndSafeLanguageNavigation(t *testing.T) {
 	ts, _, cfg, _ := newPasswordTestServer(t, false)
 	enableLinks(cfg)
-	for _, lang := range []string{"es", "pt"} {
+	for _, lang := range translatedLanguages {
 		for _, page := range []struct{ path, key string }{{"/help/authenticator", "Three steps, about five minutes."}, {"/set-password", "Opening your link…"}, {"/?err=invalid_credentials", "Invalid email or password."}} {
 			separator := "?"
 			if strings.Contains(page.path, "?") {
@@ -193,7 +199,7 @@ func TestLocalizedValuesRemainEscapedAndUntranslated(t *testing.T) {
 	if strings.Contains(string(body), "<script>alert") || !strings.Contains(string(body), `<div class="brand">`+html.EscapeString(cfg.BrandName)+`</div>`) {
 		t.Fatal("brand data was translated, interpreted, or rendered unescaped")
 	}
-	for _, lang := range []string{"es", "pt"} {
+	for _, lang := range translatedLanguages {
 		text := renderTextEmail("Example", "https://auth.example/link", "123456", 15*time.Minute, lang)
 		if !strings.Contains(text, "123456") || !strings.Contains(text, "https://auth.example/link") || !strings.Contains(text, translate(lang, "Your sign-in code:")) {
 			t.Fatal("localized email changed the sign-in credential or link")
@@ -215,7 +221,7 @@ func TestGatedActionDescriptionsHaveTranslations(t *testing.T) {
 	}
 	for _, what := range descriptions {
 		for _, source := range []string{what, strings.ToUpper(what[:1]) + what[1:]} {
-			for _, lang := range []string{"es", "pt"} {
+			for _, lang := range translatedLanguages {
 				if _, ok := languageCatalogs[lang][source]; !ok {
 					t.Errorf("%s missing %q", lang, source)
 				}
@@ -254,7 +260,7 @@ func TestStaticGoMessagesHaveTranslations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, lang := range []string{"es", "pt"} {
+			for _, lang := range translatedLanguages {
 				if _, ok := languageCatalogs[lang][source]; !ok {
 					t.Errorf("%s: %s missing %q", path, lang, source)
 				}
@@ -288,6 +294,12 @@ func TestLocalizedDatesAndCountsLeaveOpaqueValuesUntouched(t *testing.T) {
 	if got := displayDate(date, "pt", true); got != "11/11/2026 22:45" {
 		t.Fatal(got)
 	}
+	if got := displayDate(date, "de", true); got != "11.11.2026 22:45" {
+		t.Fatal(got)
+	}
+	if got := displayDate(date, "uk", false); got != "11.11.2026" {
+		t.Fatal(got)
+	}
 	if got := displayDate(date, "en", false); got != "2026-11-11" {
 		t.Fatal(got)
 	}
@@ -296,6 +308,8 @@ func TestLocalizedDatesAndCountsLeaveOpaqueValuesUntouched(t *testing.T) {
 		language, want string
 	}{
 		{12345, "en", "12,345"}, {12345, "es", "12.345"}, {12345, "pt", "12\u00a0345"},
+		{12345, "de", "12.345"}, {12345, "fr", "12\u00a0345"}, {12345, "it", "12.345"},
+		{12345, "hi", "12,345"}, {12345, "bn", "12,345"}, {12345, "uk", "12\u00a0345"},
 		{1234, "es", "1234"}, {-12345, "pt", "-12\u00a0345"}, {"123456", "es", "123456"},
 	} {
 		if got := displayNumber(test.value, test.language); got != test.want {

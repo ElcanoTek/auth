@@ -32,9 +32,15 @@ func TestRPLogoutLanguageWithoutStorage(t *testing.T) {
 		{"lang=en", "&lang=en", "en"},
 		{"lang=es-MX", "&lang=es", "es"},
 		{"lang=PT-br", "&lang=pt", "pt"},
-		{"ui_locales=fr+pt-PT+es", "&lang=pt", "pt"},
+		{"lang=de-DE", "&lang=de", "de"},
+		{"lang=fr-FR", "&lang=fr", "fr"},
+		{"lang=it-IT", "&lang=it", "it"},
+		{"lang=hi-IN", "&lang=hi", "hi"},
+		{"lang=bn-BD", "&lang=bn", "bn"},
+		{"lang=uk-UA", "&lang=uk", "uk"},
+		{"ui_locales=ja+pt-PT+es", "&lang=pt", "pt"},
 		{"lang=en&ui_locales=es", "&lang=en", "en"},
-		{"lang=fr", "", "en"},
+		{"lang=ja", "", "en"},
 		{"lang=%2F%2Fevil.invalid%2F%3Fx%3D1", "", "en"},
 		{"lang=es-%0d%0aLocation%3Ahttps%3A%2F%2Fevil.invalid", "&lang=es", "es"},
 	} {
@@ -58,7 +64,7 @@ func TestRPLogoutLanguageWithoutStorage(t *testing.T) {
 
 func TestMagicLogoutLanguageWithoutStorage(t *testing.T) {
 	ts, _, _, _ := newTestServer(t)
-	for _, lang := range []string{"en", "es", "pt"} {
+	for _, lang := range append([]string{"en"}, translatedLanguages...) {
 		t.Run(lang, func(t *testing.T) {
 			resp, err := noFollowClient().Get(ts.URL + "/logout?lang=" + lang)
 			if err != nil {
@@ -78,7 +84,7 @@ func TestMagicLogoutLanguageWithoutStorage(t *testing.T) {
 }
 
 func TestPasswordLogoutFormsCarryLanguageAndPreserveCSRF(t *testing.T) {
-	for _, lang := range []string{"en", "es", "pt"} {
+	for _, lang := range append([]string{"en"}, translatedLanguages...) {
 		t.Run(lang, func(t *testing.T) {
 			ts, st, cfg, plain := newPasswordTestServer(t, false)
 			login, session, csrf := passwordLogin(t, ts, cfg, "alice@example.com", plain)
