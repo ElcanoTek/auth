@@ -28,15 +28,18 @@ func TestLanguagePreferencePrecedence(t *testing.T) {
 		{"saved", "", "es", "pt-PT", "es"},
 		{"explicit English", "lang=en", "es", "pt", "en"},
 		{"query region", "lang=PT-br", "es", "en", "pt"},
-		{"unsupported query", "lang=ja", "es", "pt", "es"},
-		{"OIDC list", "ui_locales=ja+es-ES+pt", "pt", "en", "es"},
+		{"unsupported query", "lang=sv", "es", "pt", "es"},
+		{"OIDC list", "ui_locales=sv+es-ES+pt", "pt", "en", "es"},
 		{"query before OIDC", "lang=pt&ui_locales=es", "es", "en", "pt"},
 		{"German regional", "lang=de-AT", "en", "en", "de"},
-		{"French OIDC", "ui_locales=ja+fr-CA+en", "en", "en", "fr"},
+		{"French OIDC", "ui_locales=sv+fr-CA+en", "en", "en", "fr"},
 		{"Italian browser", "", "", "it-CH,en;q=0.5", "it"},
 		{"Hindi regional", "lang=hi-IN", "", "", "hi"},
 		{"Bengali regional", "lang=bn-BD", "", "", "bn"},
 		{"Ukrainian regional", "lang=uk-UA", "", "", "uk"},
+		{"Chinese regional", "lang=zh-CN", "", "", "zh"},
+		{"Japanese OIDC", "ui_locales=sv+ja-JP+en", "en", "en", "ja"},
+		{"Korean browser", "", "", "ko-KR,en;q=0.5", "ko"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -303,6 +306,11 @@ func TestLocalizedDatesAndCountsLeaveOpaqueValuesUntouched(t *testing.T) {
 	if got := displayDate(date, "en", false); got != "2026-11-11" {
 		t.Fatal(got)
 	}
+	for _, lang := range []string{"zh", "ja", "ko"} {
+		if got := displayDate(date, lang, true); got != "2026-11-11 22:45" {
+			t.Fatalf("%s: %s", lang, got)
+		}
+	}
 	for _, test := range []struct {
 		value          any
 		language, want string
@@ -310,6 +318,7 @@ func TestLocalizedDatesAndCountsLeaveOpaqueValuesUntouched(t *testing.T) {
 		{12345, "en", "12,345"}, {12345, "es", "12.345"}, {12345, "pt", "12\u00a0345"},
 		{12345, "de", "12.345"}, {12345, "fr", "12\u00a0345"}, {12345, "it", "12.345"},
 		{12345, "hi", "12,345"}, {12345, "bn", "12,345"}, {12345, "uk", "12\u00a0345"},
+		{12345, "zh", "12,345"}, {12345, "ja", "12,345"}, {12345, "ko", "12,345"},
 		{1234, "es", "1234"}, {-12345, "pt", "-12\u00a0345"}, {"123456", "es", "123456"},
 	} {
 		if got := displayNumber(test.value, test.language); got != test.want {
