@@ -21,7 +21,7 @@ var localeFS embed.FS
 var languageCatalogs = loadLanguageCatalogs()
 var messageSlot = regexp.MustCompile(`\{([0-9]+)\}`)
 
-var translatedLanguages = []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he"}
+var translatedLanguages = []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he", "pl", "nl", "tr"}
 
 // Parsed templates and their locale closures are immutable; reuse them across
 // server instances instead of parsing every language again for each fixture.
@@ -51,7 +51,7 @@ func loadLanguageCatalogs() map[string]map[string]string {
 
 func normalizeLanguage(raw string) string {
 	switch lang := strings.SplitN(strings.ToLower(strings.TrimSpace(raw)), "-", 2)[0]; lang {
-	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he":
+	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he", "pl", "nl", "tr":
 		return lang
 	case "iw":
 		return "he"
@@ -213,8 +213,10 @@ func displayDate(value time.Time, language string, clock bool) string {
 	switch language {
 	case "es", "pt", "fr", "it", "hi", "bn", "ar":
 		layout = "02/01/2006"
-	case "de", "uk", "ru", "he":
+	case "de", "uk", "ru", "he", "pl", "tr":
 		layout = "02.01.2006"
+	case "nl":
+		layout = "02-01-2006"
 	}
 	if clock {
 		layout += " 15:04"
@@ -282,9 +284,9 @@ func displayNumber(value any, language string) string {
 	}
 	separator := ","
 	switch language {
-	case "es", "de", "it":
+	case "es", "de", "it", "nl", "tr":
 		separator = "."
-	case "pt", "fr", "uk", "ru":
+	case "pt", "fr", "uk", "ru", "pl":
 		separator = "\u00a0"
 	}
 	var groups []string

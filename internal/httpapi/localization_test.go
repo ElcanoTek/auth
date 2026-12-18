@@ -44,6 +44,9 @@ func TestLanguagePreferencePrecedence(t *testing.T) {
 		{"Arabic OIDC", "ui_locales=sv+ar-SA+en", "en", "en", "ar"},
 		{"Hebrew browser", "", "", "he-IL,en;q=0.5", "he"},
 		{"Legacy Hebrew query", "lang=iw-IL", "", "", "he"},
+		{"Polish regional", "lang=pl-PL", "", "", "pl"},
+		{"Dutch OIDC", "ui_locales=sv+nl-NL+en", "en", "en", "nl"},
+		{"Turkish browser", "", "", "tr-TR,en;q=0.5", "tr"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -316,10 +319,13 @@ func TestLocalizedDatesAndCountsLeaveOpaqueValuesUntouched(t *testing.T) {
 			t.Fatalf("%s: %s", lang, got)
 		}
 	}
-	for _, lang := range []string{"ru", "he"} {
+	for _, lang := range []string{"ru", "he", "pl", "tr"} {
 		if got := displayDate(date, lang, false); got != "11.11.2026" {
 			t.Fatalf("%s: %s", lang, got)
 		}
+	}
+	if got := displayDate(date, "nl", true); got != "11-11-2026 22:45" {
+		t.Fatal(got)
 	}
 	if got := displayDate(date, "ar", true); got != "11/11/2026 22:45" {
 		t.Fatal(got)
@@ -333,6 +339,7 @@ func TestLocalizedDatesAndCountsLeaveOpaqueValuesUntouched(t *testing.T) {
 		{12345, "hi", "12,345"}, {12345, "bn", "12,345"}, {12345, "uk", "12\u00a0345"},
 		{12345, "zh", "12,345"}, {12345, "ja", "12,345"}, {12345, "ko", "12,345"},
 		{12345, "ru", "12\u00a0345"}, {12345, "ar", "12,345"}, {12345, "he", "12,345"},
+		{12345, "pl", "12\u00a0345"}, {12345, "nl", "12.345"}, {12345, "tr", "12.345"},
 		{1234, "es", "1234"}, {-12345, "pt", "-12\u00a0345"}, {"123456", "es", "123456"},
 	} {
 		if got := displayNumber(test.value, test.language); got != test.want {
@@ -375,6 +382,9 @@ func TestTextDirectionForRTLAndLTRPagesAndEmails(t *testing.T) {
 		{"ar", "ar", "rtl"},
 		{"he-IL", "he", "rtl"},
 		{"iw-IL", "he", "rtl"},
+		{"pl-PL", "pl", "ltr"},
+		{"nl-NL", "nl", "ltr"},
+		{"tr-TR", "tr", "ltr"},
 	} {
 		resp, body := get(t, ts.URL+"/?lang="+tt.query)
 		wantTag := `<html lang="` + tt.wantLang + `" dir="` + tt.wantDir + `"`
