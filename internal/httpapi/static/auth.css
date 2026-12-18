@@ -534,6 +534,7 @@ form + .help-link { margin-top: var(--space-4); }
 /* ── RTL overrides for vendored Flag rules & connected-script typography ── */
 [dir="rtl"] .select-wrap select { padding-right: var(--space-3); padding-left: 2rem; }
 [dir="rtl"] .select-icon { right: auto; left: 0.625rem; }
+[dir="rtl"] .modal__header { padding-right: 0; padding-left: var(--space-8); }
 [dir="rtl"] .modal__close { right: auto; left: var(--space-4); }
 [dir="rtl"] :where(.table-wrap) th,
 [dir="rtl"] :where(.table-wrap) td { text-align: start; }
