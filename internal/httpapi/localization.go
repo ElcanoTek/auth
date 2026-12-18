@@ -21,7 +21,7 @@ var localeFS embed.FS
 var languageCatalogs = loadLanguageCatalogs()
 var messageSlot = regexp.MustCompile(`\{([0-9]+)\}`)
 
-var translatedLanguages = []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko"}
+var translatedLanguages = []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he"}
 
 // Parsed templates and their locale closures are immutable; reuse them across
 // server instances instead of parsing every language again for each fixture.
@@ -51,10 +51,21 @@ func loadLanguageCatalogs() map[string]map[string]string {
 
 func normalizeLanguage(raw string) string {
 	switch lang := strings.SplitN(strings.ToLower(strings.TrimSpace(raw)), "-", 2)[0]; lang {
-	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko":
+	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he":
 		return lang
+	case "iw":
+		return "he"
 	default:
 		return ""
+	}
+}
+
+func textDir(lang string) string {
+	switch normalizeLanguage(lang) {
+	case "ar", "he":
+		return "rtl"
+	default:
+		return "ltr"
 	}
 }
 
@@ -185,6 +196,7 @@ func localizedTemplates(lang string) *template.Template {
 		},
 		"tr":       func(source string, values ...any) string { return translate(lang, source, values...) },
 		"language": func() string { return lang },
+		"dir":      func() string { return textDir(lang) },
 		"number":   func(value any) string { return displayNumber(value, lang) },
 	}).ParseFS(templateFS, "templates/*.html"))
 }
@@ -199,9 +211,9 @@ func selectedLanguage(languages []string) string {
 func displayDate(value time.Time, language string, clock bool) string {
 	layout := "2006-01-02"
 	switch language {
-	case "es", "pt", "fr", "it", "hi", "bn":
+	case "es", "pt", "fr", "it", "hi", "bn", "ar":
 		layout = "02/01/2006"
-	case "de", "uk":
+	case "de", "uk", "ru", "he":
 		layout = "02.01.2006"
 	}
 	if clock {
@@ -272,7 +284,7 @@ func displayNumber(value any, language string) string {
 	switch language {
 	case "es", "de", "it":
 		separator = "."
-	case "pt", "fr", "uk":
+	case "pt", "fr", "uk", "ru":
 		separator = "\u00a0"
 	}
 	var groups []string

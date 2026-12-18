@@ -18,8 +18,9 @@ func assertLogoutLandingLanguage(t *testing.T, ts *httptest.Server, resp *http.R
 		t.Fatalf("logout = %d %q, want 303 %q", resp.StatusCode, resp.Header.Get("Location"), location)
 	}
 	landing, body := get(t, ts.URL+location)
-	if landing.StatusCode != http.StatusOK || landing.Header.Get("Content-Language") != lang || !strings.Contains(string(body), `<html lang="`+lang+`"`) {
-		t.Fatalf("landing = %d, language %q, want %q", landing.StatusCode, landing.Header.Get("Content-Language"), lang)
+	wantTag := `<html lang="` + lang + `" dir="` + textDir(lang) + `"`
+	if landing.StatusCode != http.StatusOK || landing.Header.Get("Content-Language") != lang || !strings.Contains(string(body), wantTag) {
+		t.Fatalf("landing = %d, language %q, want %s", landing.StatusCode, landing.Header.Get("Content-Language"), wantTag)
 	}
 }
 
@@ -41,6 +42,10 @@ func TestRPLogoutLanguageWithoutStorage(t *testing.T) {
 		{"lang=zh-CN", "&lang=zh", "zh"},
 		{"lang=ja-JP", "&lang=ja", "ja"},
 		{"lang=ko-KR", "&lang=ko", "ko"},
+		{"lang=ru-RU", "&lang=ru", "ru"},
+		{"lang=ar", "&lang=ar", "ar"},
+		{"lang=he-IL", "&lang=he", "he"},
+		{"lang=iw-IL", "&lang=he", "he"},
 		{"ui_locales=sv+pt-PT+es", "&lang=pt", "pt"},
 		{"lang=en&ui_locales=es", "&lang=en", "en"},
 		{"lang=sv", "", "en"},
