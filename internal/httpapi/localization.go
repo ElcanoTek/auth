@@ -21,17 +21,21 @@ var localeFS embed.FS
 var languageCatalogs = loadLanguageCatalogs()
 var messageSlot = regexp.MustCompile(`\{([0-9]+)\}`)
 
+var translatedLanguages = []string{"es", "pt", "de", "fr", "it", "hi", "bn", "uk"}
+
 // Parsed templates and their locale closures are immutable; reuse them across
 // server instances instead of parsing every language again for each fixture.
 var compiledTemplates = sync.OnceValue(func() map[string]*template.Template {
-	return map[string]*template.Template{
-		"en": parseTemplates(), "es": localizedTemplates("es"), "pt": localizedTemplates("pt"),
+	templates := map[string]*template.Template{"en": parseTemplates()}
+	for _, lang := range translatedLanguages {
+		templates[lang] = localizedTemplates(lang)
 	}
+	return templates
 })
 
 func loadLanguageCatalogs() map[string]map[string]string {
 	catalogs := map[string]map[string]string{"en": {}}
-	for _, lang := range []string{"es", "pt"} {
+	for _, lang := range translatedLanguages {
 		raw, err := localeFS.ReadFile("locales/" + lang + ".json")
 		if err != nil {
 			panic(err)
@@ -47,12 +51,8 @@ func loadLanguageCatalogs() map[string]map[string]string {
 
 func normalizeLanguage(raw string) string {
 	switch lang := strings.SplitN(strings.ToLower(strings.TrimSpace(raw)), "-", 2)[0]; lang {
-	case "en":
-		return "en"
-	case "es":
-		return "es"
-	case "pt":
-		return "pt"
+	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk":
+		return lang
 	default:
 		return ""
 	}
@@ -177,7 +177,9 @@ func localizedTemplates(lang string) *template.Template {
 		"asset": assetURL,
 		"helpAsset": func(name string) (string, error) {
 			if lang != "en" {
-				name = lang + "/" + name
+				if url, err := assetURL("help/" + lang + "/" + name); err == nil {
+					return url, nil
+				}
 			}
 			return assetURL("help/" + name)
 		},
@@ -196,8 +198,11 @@ func selectedLanguage(languages []string) string {
 
 func displayDate(value time.Time, language string, clock bool) string {
 	layout := "2006-01-02"
-	if language == "es" || language == "pt" {
+	switch language {
+	case "es", "pt", "fr", "it", "hi", "bn":
 		layout = "02/01/2006"
+	case "de", "uk":
+		layout = "02.01.2006"
 	}
 	if clock {
 		layout += " 15:04"
@@ -264,10 +269,10 @@ func displayNumber(value any, language string) string {
 		return sign + digits
 	}
 	separator := ","
-	if language == "es" {
+	switch language {
+	case "es", "de", "it":
 		separator = "."
-	}
-	if language == "pt" {
+	case "pt", "fr", "uk":
 		separator = "\u00a0"
 	}
 	var groups []string
