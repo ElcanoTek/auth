@@ -39,19 +39,19 @@ test('explicit language wins over OIDC and saved choices', () => {
   assert.equal(result.redirect, null); assert.equal(result.saved, 'en');
 });
 test('OIDC uses first supported regional language before storage', () => {
-  const result = run({ query: 'ui_locales=ja+es-MX+pt', lang: 'es', saved: 'pt' });
+  const result = run({ query: 'ui_locales=sv+es-MX+pt', lang: 'es', saved: 'pt' });
   assert.equal(result.redirect, null); assert.equal(result.saved, 'es');
 });
 test('new supported languages are recognized from OIDC and saved preferences', () => {
-  for (const [input, want] of [['de-AT', 'de'], ['fr-CA', 'fr'], ['it-IT', 'it'], ['hi-IN', 'hi'], ['bn-BD', 'bn'], ['uk-UA', 'uk']]) {
-    const result = run({ query: 'ui_locales=ja+' + input, lang: 'en', saved: 'pt' });
+  for (const [input, want] of [['de-AT', 'de'], ['fr-CA', 'fr'], ['it-IT', 'it'], ['hi-IN', 'hi'], ['bn-BD', 'bn'], ['uk-UA', 'uk'], ['zh-CN', 'zh'], ['ja-JP', 'ja'], ['ko-KR', 'ko']]) {
+    const result = run({ query: 'ui_locales=sv+' + input, lang: 'en', saved: 'pt' });
     assert.equal(result.redirect.searchParams.get('lang'), want);
   }
 });
 test('browser fallback and blocked storage do not reload', () => {
   assert.equal(run({ lang: 'pt' }).redirect, null);
   assert.equal(run({ blocked: true, lang: 'es', query: 'lang=es' }).redirect, null);
-  assert.equal(run({ lang: 'en', saved: 'ja' }).redirect, null);
+  assert.equal(run({ lang: 'en', saved: 'sv' }).redirect, null);
 });
 test('one-time POST results are never replayed or redirected', () => {
   const result = run({ post: true, lang: 'es', saved: 'pt' });

@@ -2,7 +2,7 @@
   'use strict';
   function normalize(value) {
     var base = (value || '').trim().toLowerCase().split('-')[0];
-    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk'].indexOf(base) >= 0 ? base : '';
+    return ['en', 'es', 'pt', 'de', 'fr', 'it', 'hi', 'bn', 'uk', 'zh', 'ja', 'ko'].indexOf(base) >= 0 ? base : '';
   }
   var page = document.documentElement;
   var url = new URL(window.location.href);
