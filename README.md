@@ -302,9 +302,12 @@ On a fresh Fedora/RHEL box:
 curl -fsSL https://raw.githubusercontent.com/ElcanoTek/auth/main/install.sh | sudo bash
 ```
 
-The installer adds Git and CA certificates, clones `main` into
-`/opt/auth-src`, and starts the interactive bootstrap. If you prefer to inspect
-it first, download [`install.sh`](install.sh) and run it with `sudo bash`.
+The installer downloads the newest signed GitHub release, verifies it, and
+starts the interactive bootstrap. The box gets only the two binaries, the
+root-owned operator files they carry (`/usr/local/bin/auth` and
+`/usr/local/lib/auth/`) and its configuration and data: no source checkout, no
+compiler, no GitHub credential. If you prefer to inspect the installer first,
+download [`install.sh`](install.sh) and run it with `sudo bash`.
 
 `bootstrap.sh` is interactive. It asks for the hostname and login mode; magic
 mode additionally asks for its cookie domain and email provider:
@@ -316,10 +319,9 @@ mode additionally asks for its cookie domain and email provider:
 
 Plus a yes/no for "set up Caddy + Let's Encrypt for this hostname?". The
 script generates the Ed25519 signing keypair (and prints the public key to
-copy to verifying services), downloads and verifies the keyless Sigstore OIDC
-signed release binaries (or compiles from source with `--from-source`), drops
-a systemd unit, optionally provisions Caddy, opens 80/443 in firewalld, and
-installs `/usr/local/bin/auth` for operations.
+copy to verifying services), verifies the release's keyless Sigstore
+signatures, drops a systemd unit, optionally provisions Caddy, opens 80/443 in
+firewalld, and installs `/usr/local/bin/auth` for operations.
 
 Day-to-day:
 
@@ -338,7 +340,8 @@ auth logs                            # journalctl -fu auth-server
 auth backup                          # online sqlite snapshot
 auth doctor                          # read-only box check; add --json for a machine report
 sudo auth doctor --repair            # fix env and data-dir mode; start a stopped unit
-auth update                          # fetch + verify signed release + restart (auto-rolls-back a bad release; --from-source builds locally)
+auth update                          # fetch + verify signed release + restart (auto-rolls-back a bad release)
+sudo auth bootstrap                  # change the setup: re-run the installer's questions
 ```
 
 See **[docs/DEPLOY.md](docs/DEPLOY.md)** for the full walkthrough, the

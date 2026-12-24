@@ -12,6 +12,7 @@
 //	auth-admin user list
 //	auth-admin user delete|del <email>
 //	auth-admin audit list [email] [limit]
+//	auth-admin extract-deploy <dir>
 //
 // Reads AUTH_DATA_DIR from the env (the `auth` wrapper sources .env.local
 // before invoking us). Talks to the same SQLite file the
@@ -41,6 +42,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/elcanotek/auth"
 	"github.com/elcanotek/auth/internal/config"
 	"github.com/elcanotek/auth/internal/mfa"
 	passwordauth "github.com/elcanotek/auth/internal/password"
@@ -76,6 +78,8 @@ func main() {
 		mfaCmd(dataDir, os.Args[2:])
 	case "pubkey":
 		pubkeyCmd()
+	case "extract-deploy":
+		extractDeployCmd(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -139,8 +143,27 @@ CRYPTO
   auth-admin mfa policy [optional|admins|everyone]  show or set who must use two-factor sign-in
   auth-admin mfa policy --if-new <mode>   set it only on a new deployment (no policy stored, no accounts yet)
 
+INSTALL
+  auth-admin extract-deploy <dir>         write the operator scripts, systemd units and templates this
+                                          binary carries into an empty directory (bootstrap and update use it)
+
 Reads AUTH_DATA_DIR from the env (default /opt/auth/data).
 The 'auth' shell wrapper sources .env.local before calling us.`)
+}
+
+// extractDeployCmd writes the operator files embedded in this binary into an
+// empty directory. bootstrap.sh and update.sh run it on the verified staged
+// binary, so the installed tooling is always the release's own. It reads no
+// configuration and never opens the database.
+func extractDeployCmd(args []string) {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: auth-admin extract-deploy <dir>")
+		os.Exit(2)
+	}
+	if err := auth.ExtractBoxFiles(args[0]); err != nil {
+		fmt.Fprintf(os.Stderr, "extract-deploy: %v\n", err)
+		os.Exit(1)
+	}
 }
 
 // keygenCmd prints a fresh Ed25519 keypair as ready-to-paste env lines.

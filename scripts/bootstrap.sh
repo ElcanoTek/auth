@@ -9,8 +9,12 @@
 # firewalld) is generated or handled for you. Safe to re-run: existing
 # settings, keys and data are kept.
 #
+# It installs signed release binaries only: no source checkout, no compiler.
+# install.sh starts it on a new box; it is installed as
+# /usr/local/lib/auth/bootstrap.sh for later runs.
+#
 # Usage:
-#   sudo bash scripts/bootstrap.sh
+#   sudo auth bootstrap [--tag vYYYY.MM.DD.N]     (an installed box)
 #
 # Targets Fedora 39+ / RHEL 9+ / AlmaLinux 9+.
 
@@ -23,8 +27,7 @@ if [[ "${AUTH_BOOTSTRAP_DRY_RUN:-0}" != "1" && "${AUTH_BOOTSTRAP_NON_INTERACTIVE
   if [[ -t 1 ]]; then
     exec </dev/tty
   else
-    echo "bootstrap.sh needs an interactive terminal. Re-run locally:" >&2
-    echo "  sudo bash scripts/bootstrap.sh" >&2
+    echo "bootstrap.sh needs an interactive terminal, or AUTH_BOOTSTRAP_NON_INTERACTIVE=1 and the answers in the environment." >&2
     exit 1
   fi
 fi
@@ -32,27 +35,29 @@ fi
 APP_DIR="${APP_DIR:-/opt/auth}"
 APP_USER="${APP_USER:-auth}"
 CLI_PATH="${CLI_PATH:-/usr/local/bin/auth}"
+# shellcheck disable=SC2034
+CLI_BIN="$CLI_PATH" # the name lib/layout.sh knows it by
 
 DRY_RUN="${AUTH_BOOTSTRAP_DRY_RUN:-0}"
-FROM_SOURCE="${AUTH_FROM_SOURCE:-${AUTH_BOOTSTRAP_FROM_SOURCE:-0}}"
 RELEASE_TAG="${AUTH_BOOTSTRAP_TAG:-}"
-RELEASE_CACHE="${AUTH_RELEASE_CACHE_DIR:-/var/cache/auth-release}"
+
+no_source_build() {
+  echo "error: $1 is gone: Auth installs signed CI releases only and never builds on the box." >&2
+  echo "  Leave it out for the newest release, or name one with --tag vYYYY.MM.DD.N." >&2
+  exit 1
+}
+[[ "${AUTH_FROM_SOURCE:-0}" != "1" && "${AUTH_BOOTSTRAP_FROM_SOURCE:-0}" != "1" ]] || no_source_build AUTH_FROM_SOURCE
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --from-source) FROM_SOURCE=1 ;;
-    --artifact)    FROM_SOURCE=0 ;;
+    --from-source) no_source_build --from-source ;;
+    --artifact)    ;; # the only mode; accepted from older habits
     --tag)         shift; [[ $# -gt 0 ]] || { echo "error: --tag requires a release tag" >&2; exit 1; }; RELEASE_TAG="$1" ;;
     --tag=*)       RELEASE_TAG="${1#*=}" ;;
     *)             echo "error: unknown argument: $1" >&2; exit 1 ;;
   esac
   shift
 done
-if [[ "$FROM_SOURCE" == "1" && -n "$RELEASE_TAG" ]]; then
-  echo "error: --from-source and --tag cannot be used together" >&2
-  exit 1
-fi
-
 if [[ -t 1 && "${TERM:-}" != "dumb" ]]; then
   c_reset=$'\033[0m' c_dim=$'\033[2m' c_red=$'\033[0;31m'
   c_green=$'\033[0;32m' c_yellow=$'\033[0;33m'
@@ -68,38 +73,6 @@ ok()   { printf '%s✓ %s%s\n' "$c_green" "$*" "$c_reset"; }
 warn() { printf '%s! %s%s\n' "$c_yellow" "$*" "$c_reset" >&2; }
 die()  { printf '%s✗ %s%s\n' "$c_red" "$*" "$c_reset" >&2; exit 1; }
 
-# Copy SRC onto DEST as a root-owned regular file. A symlink destination is
-# replaced; a symlink source is refused. GNU install would follow either.
-install_root_script() {
-  local src="$1" dest="$2" mode="${3:-0755}" dir tmp
-  if [[ -L "$src" || ! -f "$src" ]]; then
-    echo "refusing to install $dest: $src is missing or a symlink" >&2
-    return 1
-  fi
-  dir="$(dirname -- "$dest")"
-  if [[ -L "$dir" ]]; then
-    echo "refusing to install under symlink $dir" >&2
-    return 1
-  fi
-  if [[ ! -d "$dir" ]]; then
-    mkdir -p -- "$dir"
-    if [[ $EUID -eq 0 ]]; then
-      chown root:root -- "$dir"
-      chmod 0755 -- "$dir"
-    fi
-  fi
-  if [[ -L "$dir" || ! -d "$dir" ]]; then
-    echo "refusing to install under $dir" >&2
-    return 1
-  fi
-  tmp="$(mktemp "$dir/.install.XXXXXX")"
-  cp -f -- "$src" "$tmp"
-  if [[ $EUID -eq 0 ]]; then
-    chown root:root -- "$tmp"
-  fi
-  chmod "$mode" -- "$tmp"
-  mv -Tf -- "$tmp" "$dest"
-}
 ask()  { printf '%s?%s %s ' "$c_cyan" "$c_reset" "$*" >&2; }
 
 NON_INTERACTIVE="${AUTH_BOOTSTRAP_NON_INTERACTIVE:-0}"
@@ -213,88 +186,70 @@ ${c_bold}Elcano Auth — interactive install${c_reset}
 ${c_dim}Fedora / RHEL 9+  •  systemd  •  SQLite  •  optional Caddy${c_reset}
 
 This will:
-  • install system deps (git, curl, rsync, openssl, sqlite, bind-utils; Caddy if asked)
+  • install system deps (curl, openssl, sqlite, bind-utils; git for a bundle URL; Caddy if asked)
   • create an '${APP_USER}' system user; root owns ${APP_DIR}, the service owns only data/
-  • install verified signed release binaries (auth-server + auth-admin; or build with --from-source)
+  • install verified signed release binaries (auth-server + auth-admin); nothing is built here
   • generate the Ed25519 signing keypair and, in password mode, the two-factor key
   • in password mode, require two-factor sign-in of administrators on a new deployment
   • write .env.local from your answers (hostname, mode, branding, TLS)
   • install the systemd units and (optionally) Caddy with automatic TLS
-  • drop /usr/local/bin/auth — the operator CLI
+  • install the operator command ${CLI_PATH} and its scripts beside it, in lib/auth
 
 Safe to re-run: existing .env.local and data/ are preserved.
 
 EOF
 
-[[ $EUID -eq 0 ]] || die "run as root: sudo bash scripts/bootstrap.sh"
+[[ $EUID -eq 0 ]] || die "run as root: sudo auth bootstrap"
 
 if [[ ! -f /etc/fedora-release && ! -f /etc/redhat-release ]]; then
   warn "this installer targets Fedora/RHEL. The dnf step will fail elsewhere."
   confirm AUTH_BOOTSTRAP_CONTINUE_ON_UNSUPPORTED_OS "Continue anyway?" n || exit 1
 fi
 
-SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-[[ -d "$SRC_DIR/cmd/auth-server" ]] || die "not running from a repo checkout — clone first and re-run from inside it"
-# Root sources the layout library from this checkout and syncs it into
-# $APP_DIR, so the checkout must be root's alone (no service-owned or
+# The libraries sit beside this script: in the directory the verified
+# auth-admin wrote (install.sh), or in /usr/local/lib/auth. Root sources them,
+# so that directory must be root's alone (no service-owned or
 # group/world-writable path in or above it). Checked before sourcing.
-require_trusted_checkout() {
-  local p owner mode stray
-  p="$(readlink -f -- "$1")" || die "$1 does not resolve"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+require_trusted_scripts() {
+  local p="$SCRIPT_DIR" owner mode stray
   while :; do
-    owner="$(stat -c '%U' "$p")" || die "cannot stat $p"
-    mode="$(stat -c '%a' "$p")"
-    [[ "$owner" == "root" ]] || die "$p is owned by $owner; the source checkout and everything above it must be root's (chown -R root:root)"
-    [[ "$((8#$mode & 8#022))" -eq 0 ]] || die "$p is writable by group or others; run bootstrap from a checkout only root can write"
+    read -r owner mode < <(stat -c '%U %a' "$p") || die "cannot stat $p"
+    [[ "$owner" == "root" ]] || die "$p is owned by $owner; the scripts and everything above them must be root's (chown -R root:root)"
+    [[ "$((8#$mode & 8#022))" -eq 0 ]] || die "$p is writable by group or others; run bootstrap from a directory only root can write"
     [[ "$p" == "/" ]] && break
     p="$(dirname "$p")"
   done
-  stray="$(find "$(readlink -f -- "$1")" \( ! -user root -o -perm -g+w -o -perm -o+w -o -type l \) -print -quit 2>/dev/null)"
-  [[ -z "$stray" ]] || die "$stray is not root's, is writable by group/others, or is a symlink; fix the checkout first (chown -R root:root $1 && chmod -R go-w $1)"
+  stray="$(find "$SCRIPT_DIR" \( ! -user root -o -perm -g+w -o -perm -o+w -o -type l \) -print -quit)"
+  [[ -z "$stray" ]] || die "$stray is not root's, is writable by group/others, or is a symlink; fix $SCRIPT_DIR first (chown -R root:root, chmod -R go-w)"
 }
-require_trusted_checkout "$SRC_DIR"
+require_trusted_scripts
+# All of them now: this run replaces /usr/local/lib/auth further down.
 # shellcheck disable=SC1091
-. "$SRC_DIR/scripts/lib/layout.sh"
+. "$SCRIPT_DIR/lib/layout.sh"
 # shellcheck disable=SC1091
-. "$SRC_DIR/scripts/lib/release.sh"
-# Sourced now, not at the Caddy step: a signed-release install may move the
-# checkout to a release that predates this file before that step runs.
+. "$SCRIPT_DIR/lib/release.sh"
 # shellcheck disable=SC1091
-. "$SRC_DIR/scripts/lib/caddyfile.sh"
-layout_require_trusted "$SRC_DIR"
-# `auth update` pulls and updates from /opt/auth-src; a checkout elsewhere
-# installs fine but the first update would not find it.
-if [[ "$(readlink -f -- "$SRC_DIR")" != "/opt/auth-src" ]]; then
-  warn "this checkout is $SRC_DIR; 'auth update' expects /opt/auth-src. Either move it there afterwards or run updates with SRC_DIR=$SRC_DIR."
-fi
+. "$SCRIPT_DIR/lib/caddyfile.sh"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib/dnscheck.sh"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib/ssh.sh"
 # Git must never stop for a username or token in the middle of the install:
 # a bundle repository the box has no credential for is reported instead.
 export GIT_TERMINAL_PROMPT=0
-# A small box builds one package at a time so the Go compiler does not get
-# killed for memory when --from-source is used.
-if [[ "$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)" -lt 2500000 ]]; then
-  export LAYOUT_BUILD_GOFLAGS="${LAYOUT_BUILD_GOFLAGS:-} -p=1"
-fi
-
 # ── 1. system packages ──────────────────────────────────────────────
 step "1/6  Installing system dependencies via dnf"
-PKGS=(git curl rsync openssl sqlite bind-utils python3)
-if [[ "$FROM_SOURCE" == "1" ]]; then
-  PKGS+=(golang)
-fi
+PKGS=(curl openssl sqlite bind-utils python3)
 if [[ "${AUTH_BOOTSTRAP_SKIP_PACKAGES:-0}" == "1" ]]; then
   info "AUTH_BOOTSTRAP_SKIP_PACKAGES=1: not running dnf (test harness)"
 else
   info "dnf install ${PKGS[*]}"
   dnf install -y "${PKGS[@]}" >/dev/null || die "dnf install failed; run 'dnf install -y ${PKGS[*]}' by hand to see why"
 fi
-if [[ "$FROM_SOURCE" == "1" ]]; then
-  need_cmd go
-fi
 need_cmd curl
 need_cmd sha256sum
 need_cmd sqlite3
-need_cmd rsync
 need_cmd runuser
 ok "installed: ${PKGS[*]}"
 
@@ -304,7 +259,7 @@ if ! id -u "$APP_USER" >/dev/null 2>&1; then
   useradd --system --shell /usr/sbin/nologin --home-dir "$APP_DIR" --create-home "$APP_USER"
 fi
 # Root owns the tree; the service user owns only its data directory (see
-# scripts/lib/layout.sh). useradd --create-home made the directory
+# lib/layout.sh). useradd --create-home made the directory
 # service-owned; layout_apply puts it right, on a fresh box and on one
 # installed under the previous layout alike.
 install -d -m 0755 -o root -g root "$APP_DIR" "$APP_DIR/bin"
@@ -375,8 +330,8 @@ ask_until_valid LOGIN_MODE_ANSWER AUTH_BOOTSTRAP_LOGIN_MODE "Login mode" "$MODE_
 # 3c — client branding bundle (optional). The same repository Fleet consumes
 # (FLEET_CLIENT_CONFIG_DIR); Auth reads only its `branding:` block. A git URL
 # is cloned to $CLIENT_CHECKOUT (a sibling of $APP_DIR, deliberately outside
-# it: the source sync below runs rsync --delete over $APP_DIR) with the box's
-# stored git credentials and fast-forwarded on every `auth update`; a local
+# it: $APP_DIR holds only the installation) with the box's stored git
+# credentials or ssh key and fast-forwarded on every `auth update`; a local
 # path is canonicalised and used as-is.
 say
 say "  Client branding bundle — a git URL or local path of the client's config"
@@ -395,16 +350,20 @@ if [[ -n "$CLIENT_CONFIG_ANSWER" ]]; then
   case "$CLIENT_CONFIG_ANSWER" in
     http://*@*|https://*@*)
       # The prompt echoes and the clone error prints the URL: a token belongs
-      # in the box's git credential store (bootstrap already configured it for
-      # the auth repository), never in the URL.
+      # in the box's git credential store, never in the URL.
       die "do not put credentials in the bundle URL; store them with git's credential helper and use the plain https:// URL"
       ;;
     http://*|https://*|git@*|ssh://*)
       CLIENT_CONFIG_DIR="$CLIENT_CHECKOUT"
       if [[ "$DRY_RUN" != "1" ]]; then
+        # The only thing on the box that needs git.
+        if ! command -v git >/dev/null 2>&1; then
+          info "dnf install git (for the client bundle)"
+          dnf install -y git >/dev/null || die "dnf install git failed; the client bundle is a git repository"
+        fi
         # Reach the repository before anything is written, so a missing
         # credential is a clear message now rather than a failure after the
-        # build. Tokens live in the box's git credential store (see
+        # download. Tokens live in the box's git credential store (see
         # docs/DEPLOY.md, "Branding from the client bundle").
         if ! git -c core.hooksPath=/dev/null ls-remote --exit-code --quiet "$CLIENT_CONFIG_ANSWER" HEAD >/dev/null 2>&1; then
           die "cannot reach the bundle repository $CLIENT_CONFIG_ANSWER: store a read-only token for its host with 'git config --global credential.helper store' and one authenticated 'git ls-remote $CLIENT_CONFIG_ANSWER', then re-run"
@@ -412,7 +371,7 @@ if [[ -n "$CLIENT_CONFIG_ANSWER" ]]; then
         if [[ -d "$CLIENT_CONFIG_DIR/.git" ]]; then
           layout_bundle_migrate "$CLIENT_CONFIG_DIR"
           # Remember where the live bundle was: if this run fails later (a
-          # refused configuration, a failed build) the checkout goes back,
+          # refused configuration, a failed download) the checkout goes back,
           # so the running service is not left with a bundle it never
           # accepted.
           BUNDLE_BEFORE="$(layout_bundle_git "$CLIENT_CONFIG_DIR" rev-parse HEAD 2>/dev/null || true)"
@@ -431,11 +390,10 @@ if [[ -n "$CLIENT_CONFIG_ANSWER" ]]; then
       [[ "$DRY_RUN" == "1" || -f "$CLIENT_CONFIG_DIR/manifest.yaml" ]] || die "$CLIENT_CONFIG_DIR has no manifest.yaml"
       ;;
   esac
-  # The source sync below (and every `auth update`) runs rsync --delete over
-  # $APP_DIR, so a bundle inside it would be wiped on the next update and the
-  # service would then refuse to start. Refuse the layout up front.
+  # $APP_DIR holds only the installation: `auth update` removes an old source
+  # tree there and makes the rest root's. Refuse a bundle inside it up front.
   case "$CLIENT_CONFIG_DIR/" in
-    "$APP_DIR"/*) die "the client bundle must live outside $APP_DIR (it is synced with rsync --delete); use $CLIENT_CHECKOUT or another path" ;;
+    "$APP_DIR"/*) die "the client bundle must live outside $APP_DIR (that directory holds only the installation); use $CLIENT_CHECKOUT or another path" ;;
   esac
 fi
 
@@ -591,8 +549,6 @@ else
   # DNS pre-check so a misconfigured record shows up BEFORE we ask ACME. It
   # asks public DNS, not this box's resolver: /etc/hosts points the box's own
   # name at loopback, which is not what Let's Encrypt sees.
-  # shellcheck disable=SC1091
-  . "$SRC_DIR/scripts/lib/dnscheck.sh"
   dns_precheck "$HOSTNAME_ANSWER" || warn "  You can pick 'tls internal' (self-signed) below to skip ACME."
 
   if confirm AUTH_BOOTSTRAP_SETUP_CADDY "Set up Caddy + auto-TLS for ${HOSTNAME_ANSWER}?" y; then
@@ -634,8 +590,7 @@ step "4/6  Writing ${ENV_FILE}"
 # set again (tuned TTLs, rate limits, blocked terms, return-to hosts, an
 # SMTP relay, previous public keys, ...) is appended back afterwards,
 # verbatim, so a re-run never silently drops a setting.
-# The backup lives under data/ (excluded from the source sync below, which
-# runs rsync --delete over the rest of $APP_DIR) so it survives this run.
+# The backup lives under data/, with the other backups.
 layout_require_real "$ENV_FILE"
 OLD_ENV_FILE=""
 if [[ -f "$ENV_FILE" ]]; then
@@ -780,64 +735,27 @@ info "Public signing key — set AUTH_SIGNING_PUBKEY to this on each verifying s
 printf '    AUTH_SIGNING_PUBKEY=%s\n' "$AUTH_SIGNING_PUBKEY"
 
 # ── 5. stage + install ──────────────────────────────────────────────
-if [[ "$FROM_SOURCE" == "1" ]]; then
-  step "5/6  Building auth-server + auth-admin (from source)"
-else
-  step "5/6  Fetching and verifying signed release (auth-server + auth-admin)"
-fi
+step "5/6  Fetching and verifying signed release (auth-server + auth-admin)"
 
 STAGING="$(mktemp -d)"
-SRC_BEFORE_SHA="$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || echo '')"
-SRC_BEFORE_BRANCH="$(git -C "$SRC_DIR" symbolic-ref -q --short HEAD 2>/dev/null || echo '')"
-SRC_MOVED=0
-restore_src_on_failure() {
-  [[ "${BOOTSTRAP_DONE:-0}" != "1" && "$SRC_MOVED" == "1" && -n "$SRC_BEFORE_SHA" ]] || return 0
-  if [[ -n "$SRC_BEFORE_BRANCH" ]]; then
-    git -C "$SRC_DIR" checkout --quiet -B "$SRC_BEFORE_BRANCH" "$SRC_BEFORE_SHA" 2>/dev/null || true
-  else
-    git -C "$SRC_DIR" checkout --quiet --detach "$SRC_BEFORE_SHA" 2>/dev/null || true
-  fi
-}
-trap 'rm -rf "$STAGING" "$ENV_OUT"; restore_src_on_failure || true; restore_bundle_on_failure' EXIT
-if [[ "$FROM_SOURCE" == "1" ]]; then
-  layout_build "$SRC_DIR" "$STAGING"
-else
-  if [[ -z "$RELEASE_TAG" ]]; then
-    RELEASE_TAG="$(auth_release_latest_tag)" \
-      || die "could not query the latest release from GitHub — retry, name one with --tag vYYYY.MM.DD.N, or pass --from-source"
-  fi
-  if [[ "${AUTH_BOOTSTRAP_NO_PULL:-0}" != "1" ]]; then
-    git -C "$SRC_DIR" -c maintenance.autoDetach=false -c gc.autoDetach=false fetch --quiet --tags origin || true
-  fi
-  release_sha="$(git -C "$SRC_DIR" rev-parse -q --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null)" \
-    || die "release ${RELEASE_TAG} is not a tag in ${SRC_DIR}"
-  [[ -z "$(git -C "$SRC_DIR" status --porcelain --untracked-files=normal 2>/dev/null)" ]] \
-    || die "cannot install a signed release from a modified checkout ($SRC_DIR has uncommitted or untracked files) — commit/reset them or pass --from-source"
-  if [[ "$SRC_BEFORE_SHA" != "$release_sha" ]]; then
-    if git -C "$SRC_DIR" show-ref --quiet --verify refs/remotes/origin/main; then
-      git -C "$SRC_DIR" merge-base --is-ancestor "$release_sha" refs/remotes/origin/main \
-        || die "release ${RELEASE_TAG} is not on origin/main — refusing to move $SRC_DIR off its branch"
-      if git -C "$SRC_DIR" merge-base --is-ancestor "$release_sha" "$SRC_BEFORE_SHA"; then
-        git -C "$SRC_DIR" merge-base --is-ancestor "$SRC_BEFORE_SHA" refs/remotes/origin/main \
-          || die "$SRC_DIR has local commits that are not on origin/main; moving it back to ${RELEASE_TAG} would strand them — push/reset them first or pass --from-source"
-      fi
-    elif git -C "$SRC_DIR" merge-base --is-ancestor "$release_sha" "$SRC_BEFORE_SHA"; then
-      die "$SRC_DIR has local commits past ${RELEASE_TAG} and no origin/main to verify they are pushed — push/reset them first or pass --from-source"
-    fi
-  fi
-  auth_release_verify_manifest "$SRC_DIR" "$RELEASE_TAG" "$release_sha" "$RELEASE_CACHE" \
-    || die "release ${RELEASE_TAG} could not be verified — nothing was installed"
-  if [[ "$SRC_BEFORE_SHA" != "$release_sha" ]]; then
-    git -C "$SRC_DIR" checkout --quiet --detach "refs/tags/${RELEASE_TAG}" \
-      || die "could not align $SRC_DIR to release ${RELEASE_TAG} (${release_sha:0:12})"
-    SRC_MOVED=1
-    require_trusted_checkout "$SRC_DIR"
-  fi
-  [[ "$(git -C "$SRC_DIR" rev-parse HEAD)" == "$release_sha" ]] \
-    || die "$SRC_DIR HEAD does not match release ${RELEASE_TAG} (${release_sha:0:12})"
-  layout_stage_release "$SRC_DIR" "$STAGING" "$RELEASE_TAG" "$release_sha"
-  ok "signed release ${RELEASE_TAG} verified and staged"
+trap 'rm -rf "$STAGING" "$ENV_OUT"; restore_bundle_on_failure' EXIT
+if [[ -z "$RELEASE_TAG" ]]; then
+  RELEASE_TAG="$(auth_release_latest_tag)" \
+    || die "could not query the latest release from GitHub — retry, or name one with --tag vYYYY.MM.DD.N"
 fi
+unset GITHUB_TOKEN GH_TOKEN # nothing below needs them
+auth_release_is_tag "$RELEASE_TAG" || die "--tag must be a release tag like v2026.11.07.1, got: ${RELEASE_TAG}"
+DEPLOYED_TAG="$(layout_deployed_tag)"
+if [[ -n "$DEPLOYED_TAG" ]] && auth_release_older "$RELEASE_TAG" "$DEPLOYED_TAG"; then
+  die "release ${RELEASE_TAG} is older than the deployed ${DEPLOYED_TAG}; to roll back: sudo auth update --tag ${RELEASE_TAG} --allow-downgrade"
+fi
+stage_rc=0
+layout_stage_release "$STAGING" "$RELEASE_TAG" || stage_rc=$?
+case "$stage_rc" in
+  0) ok "signed release ${RELEASE_TAG} verified and staged" ;;
+  3) die "release ${RELEASE_TAG} predates binary-only installs and carries no operator files; name a newer one with --tag" ;;
+  *) die "release ${RELEASE_TAG} could not be verified and staged — nothing was installed" ;;
+esac
 
 # Pre-flight before anything live is replaced: the staged build must accept
 # the candidate configuration (the same check `auth update` runs). On a
@@ -853,7 +771,7 @@ fi
 ok "configuration accepted by the new build"
 
 # Root writes the env file, the service reads it: root:auth 0640, installed
-# over the live file in one step, then source, binaries and CLI. The live
+# over the live file in one step, then the binaries and operator files. The live
 # env and binaries are snapshotted first (root-private), so a failure in
 # the middle of this swap puts them back together with the bundle instead
 # of leaving a new env beside half-replaced binaries.
@@ -862,12 +780,13 @@ ok "configuration accepted by the new build"
 SNAP="$(mktemp -d)"; chmod 0700 "$SNAP"
 # The snapshot holds the live secrets: from this moment a failure removes it
 # (nothing has been swapped yet, so there is nothing to put back).
-trap 'restore_src_on_failure || true; restore_bundle_on_failure || true; rm -rf "$SNAP" "$STAGING" "$ENV_OUT" 2>/dev/null || true' EXIT
+trap 'restore_bundle_on_failure || true; rm -rf "$SNAP" "$STAGING" "$ENV_OUT" 2>/dev/null || true' EXIT
 SNAP_CREATED=()
 if [[ -f "$ENV_FILE" ]]; then cp -p "$ENV_FILE" "$SNAP/env"; else SNAP_CREATED+=("$ENV_FILE"); fi
 for b in auth-server auth-admin; do
   if [[ -f "$APP_DIR/bin/$b" ]]; then cp -p "$APP_DIR/bin/$b" "$SNAP/$b"; else SNAP_CREATED+=("$APP_DIR/bin/$b"); fi
 done
+if [[ -f "$APP_DIR/release.json" ]]; then cp -p "$APP_DIR/release.json" "$SNAP/release.json"; else SNAP_CREATED+=("$APP_DIR/release.json"); fi
 restore_install_on_failure() {
   [[ "$BOOTSTRAP_DONE" != "1" && -n "${SNAP:-}" && -d "$SNAP" ]] || return 0
   local b p restored=0 removed=0 failed=0
@@ -883,6 +802,9 @@ restore_install_on_failure() {
       if install -o root -g root -m 0755 "$SNAP/$b" "$APP_DIR/bin/$b"; then restored=1; else failed=1; warn "could not put $APP_DIR/bin/$b back; the previous copy is in $SNAP/$b"; fi
     fi
   done
+  if [[ -f "$SNAP/release.json" ]] && ! cmp -s "$SNAP/release.json" "$APP_DIR/release.json"; then
+    if layout_install_file "$SNAP/release.json" "$APP_DIR/release.json" 0644; then restored=1; else failed=1; warn "could not put $APP_DIR/release.json back; the previous copy is in $SNAP/release.json"; fi
+  fi
   for p in "${SNAP_CREATED[@]}"; do
     [[ -e "$p" ]] || continue
     if rm -f -- "$p"; then removed=1; else failed=1; warn "could not remove $p, which this run created"; fi
@@ -900,11 +822,12 @@ restore_install_on_failure() {
 }
 # Restores first, each best-effort; cleanup last, so a failing rm cannot
 # skip a restore.
-trap 'restore_install_on_failure || true; restore_src_on_failure || true; restore_bundle_on_failure || true; rm -rf "$STAGING" "$ENV_OUT" 2>/dev/null || true' EXIT
+trap 'restore_install_on_failure || true; restore_bundle_on_failure || true; rm -rf "$STAGING" "$ENV_OUT" 2>/dev/null || true' EXIT
 install -o root -g "$APP_USER" -m 0640 "$ENV_OUT" "$ENV_FILE"
 rm -f "$ENV_OUT"
-layout_install_tree "$SRC_DIR" "$STAGING"
+layout_install_binaries "$STAGING"
 layout_apply
+layout_install_operator "$STAGING/operator" # LIB_DIR and CLI_PATH
 # From here the install is the new one and the bundle it was checked against
 # stays: a later failure (Caddy, motd, or this cleanup) must not move
 # anything back.
@@ -912,10 +835,6 @@ BOOTSTRAP_DONE=1
 trap - EXIT
 rm -rf "$STAGING" "$SNAP" 2>/dev/null || warn "could not remove the temporary directories $STAGING $SNAP"
 ok "env seeded"
-
-install_root_script "$APP_DIR/deploy/auth-cli" "$CLI_PATH"
-install_root_script "$APP_DIR/scripts/doctor.sh" "$(dirname -- "$(dirname -- "$CLI_PATH")")/lib/auth/doctor.sh"
-install_root_script "$APP_DIR/scripts/lib/envfile.sh" "$(dirname -- "$(dirname -- "$CLI_PATH")")/lib/auth/lib/envfile.sh" 0644
 
 # The listen address the server will use (default 127.0.0.1:9000; a re-run
 # keeps a tuned one), for the health check below.
@@ -926,8 +845,8 @@ case "${HEALTH_ADDR%:*}" in ""|"0.0.0.0"|"[::]"|"::"|"*") HEALTH_ADDR="127.0.0.1
 if [[ "$DRY_RUN" == "1" ]]; then
   info "DRY_RUN: skipping systemd install + start"
 else
-  install -m 0644 "$APP_DIR/deploy/auth-server.service" /etc/systemd/system/
-  install -m 0644 "$APP_DIR/deploy/auth.target"         /etc/systemd/system/
+  install -m 0644 "$LIB_DIR/deploy/auth-server.service" /etc/systemd/system/
+  install -m 0644 "$LIB_DIR/deploy/auth.target"         /etc/systemd/system/
   systemctl daemon-reload
   systemctl enable auth.target >/dev/null 2>&1 || true
   systemctl restart auth-server.service
@@ -941,6 +860,7 @@ else
     die "auth-server did not come up on http://$HEALTH_ADDR (see: journalctl -u auth-server -n 50 --no-pager)"
   fi
   ok "systemd units + ${CLI_PATH} installed; auth-server is healthy on $HEALTH_ADDR"
+  layout_purge_legacy || warn "could not remove the old source copy from $APP_DIR"
 fi
 
 
@@ -972,8 +892,8 @@ elif [[ "$SETUP_CADDY" == "y" ]]; then
   tmp=$(mktemp)
   # One global block, first (Caddy allows only one): HTTP/1.1 + HTTP/2 only,
   # plus the ACME contact. auth_caddyfile_render was sourced at the top.
-  auth_caddyfile_render "$APP_DIR/deploy/Caddyfile" "$HOSTNAME_ANSWER" "$LE_EMAIL" > "$tmp" ||
-    die "could not render the Caddyfile from $APP_DIR/deploy/Caddyfile"
+  auth_caddyfile_render "$LIB_DIR/deploy/Caddyfile" "$HOSTNAME_ANSWER" "$LE_EMAIL" > "$tmp" ||
+    die "could not render the Caddyfile from $LIB_DIR/deploy/Caddyfile"
   if [[ "$USE_LETSENCRYPT" != "y" ]]; then
     sed -i '/^'"${HOSTNAME_ANSWER//./\\.}"' {/a\\ttls internal' "$tmp"
   fi
@@ -1018,7 +938,7 @@ elif [[ "$SETUP_CADDY" == "y" ]]; then
 else
   if [[ "$COOKIE_SECURE" == "true" ]]; then
     warn "no Caddy: auth-server listens on 127.0.0.1:9000 only and expects HTTPS at https://${HOSTNAME_ANSWER}."
-    warn "  Put your own TLS reverse proxy in front (see deploy/Caddyfile for the headers it must pass) before anyone signs in."
+    warn "  Put your own TLS reverse proxy in front (see $LIB_DIR/deploy/Caddyfile for the headers it must pass) before anyone signs in."
   else
     info "skipping Caddy — reach the app at http://${HOSTNAME_ANSWER}:9000"
   fi
@@ -1051,8 +971,6 @@ remove_cockpit
 # without it: write /etc/ssh/sshd_config.d/01-no-password-login.conf, check it
 # with sshd -t, reload sshd. Skipped (with a warning) when no authorized key is
 # installed; AUTH_KEEP_SSH_PASSWORDS=1 skips it. Never fails the install.
-# shellcheck disable=SC1091
-. "$SRC_DIR/scripts/lib/ssh.sh"
 ssh_key_only
 
 # ── hostname ────────────────────────────────────────────────────────
@@ -1141,9 +1059,9 @@ set_box_hostname "$HOSTNAME_ANSWER"
 # image ships its own /etc/motd (cloud-init's notice) that must not survive.
 # update.sh keeps it in sync on existing boxes.
 if [[ "$DRY_RUN" == "1" ]]; then
-  info "DRY_RUN: would install $APP_DIR/deploy/motd to /etc/motd"
+  info "DRY_RUN: would install $LIB_DIR/deploy/motd to /etc/motd"
 else
-  install -m 0644 "$APP_DIR/deploy/motd" /etc/motd
+  install -m 0644 "$LIB_DIR/deploy/motd" /etc/motd
 fi
 
 # Two-factor sign-in for administrators from the first account on: a new
@@ -1244,7 +1162,7 @@ if [[ "$LOGIN_MODE_ANSWER" == "password" ]]; then
       say "    4. Once every administrator has one: ${c_dim}auth mfa policy admins${c_reset}" ;;
   esac
 else
-  say "  Next: drop the forward_auth snippet from deploy/Caddyfile into"
+  say "  Next: drop the forward_auth snippet from ${LIB_DIR}/deploy/Caddyfile into"
   say "  each downstream service's Caddyfile to gate it on this cookie."
 fi
 say

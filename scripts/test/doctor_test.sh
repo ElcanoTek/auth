@@ -17,17 +17,15 @@ APP_USER="$(id -un)"
 TEST_USER="$APP_USER"
 BIN="$TMP/bin"
 APP="$TMP/app"
-SRC="$TMP/src"
+LIB="$TMP/lib"
+REL="$TMP/rel"
 DATA="$APP/data"
 LOG="$TMP/systemctl.log"
-mkdir -p "$BIN" "$DATA" "$SRC"
+mkdir -p "$BIN" "$DATA" "$APP/bin" "$LIB" "$REL"
 cat > "$BIN/git" <<'EOF'
 #!/usr/bin/env bash
-if [[ "$*" == *fetch* ]]; then
-  echo "git fetch is not allowed during doctor --check" >&2
-  exit 99
-fi
-exec /usr/bin/git "$@"
+echo "doctor must not run git: $*" >> "${DOCTOR_GIT_LOG:?}"
+exit 99
 EOF
 chmod 755 "$BIN/git"
 chmod 700 "$DATA"
@@ -36,15 +34,24 @@ if getent group "$APP_USER" >/dev/null 2>&1; then
 fi
 printf 'ok\n' > "$DATA/state.db"
 
-git -C "$SRC" init -q -b main
-git -C "$SRC" config user.email t@example.com
-git -C "$SRC" config user.name t
-printf 'hi\n' > "$SRC/README"
-git -C "$SRC" add README
-git -C "$SRC" commit -q -m init
-git init -q --bare "$TMP/origin.git"
-git -C "$SRC" remote add origin "$TMP/origin.git"
-git -C "$SRC" push -q origin main
+# An installed signed release: two binaries and the manifest that names them.
+cp "$REPO/scripts/cosign.lock" "$LIB/cosign.lock"
+case "$(uname -m)" in aarch64|arm64) ARCH=arm64 ;; *) ARCH=amd64 ;; esac
+write_release() {
+  local tag="$1" b
+  printf 'server %s\n' "$tag" > "$APP/bin/auth-server"
+  printf 'admin %s\n' "$tag" > "$APP/bin/auth-admin"
+  {
+    printf '{\n  "schema": 1,\n  "tag": "%s",\n  "binaries": {\n' "$tag"
+    for b in auth-server auth-admin; do
+      printf '    "%s-linux-%s": {\n      "sha256": "%s"\n    }' "$b" "$ARCH" "$(sha256sum "$APP/bin/$b" | awk '{print $1}')"
+      [[ "$b" == auth-admin ]] || printf ','
+      printf '\n'
+    done
+    printf '  }\n}\n'
+  } > "$APP/release.json"
+}
+write_release v2026.04.19.2
 
 cat > "$APP/.env.local" <<EOF
 AUTH_ADDR=127.0.0.1:9000
@@ -101,6 +108,10 @@ cat > "$BIN/curl" <<'EOF'
 #!/usr/bin/env bash
 url="${*: -1}"
 case "$url" in
+  https://api.github.com/repos/ElcanoTek/auth/releases/latest)
+    [[ -z "${DOCTOR_API_DOWN:-}" ]] || exit 22
+    printf '{\n  "tag_name": "v2026.04.19.2"\n}\n'
+    ;;
   *releases.json*)
     printf '%s\n' '[{"version":"44"},{"version":"45 Beta"}]'
     ;;
@@ -159,7 +170,10 @@ EOF
 export PATH="$BIN:/usr/sbin:/usr/bin:/sbin:/bin"
 export DOCTOR_STUB_LOG="$LOG"
 export AUTH_APP_DIR="$APP"
-export AUTH_SRC_DIR="$SRC"
+export AUTH_LIB_DIR="$LIB"
+export AUTH_LEGACY_SRC="$TMP/auth-src"
+export AUTH_TOOLCHAIN_PATH="$TMP/tools"
+export DOCTOR_GIT_LOG="$TMP/git.log"
 export AUTH_ENV_FILE="$APP/.env.local"
 export AUTH_APP_USER="$APP_USER"
 export AUTH_OS_RELEASE="$TMP/os-release"
@@ -169,7 +183,7 @@ export AUTH_OS_RELEASE="$TMP/os-release"
 auth_caddyfile_render "$REPO/deploy/Caddyfile" auth.example.com ops@example.com > "$TMP/Caddyfile"
 export AUTH_CADDYFILE="$TMP/Caddyfile"
 # The auth CLI exports APP_DIR for root. Keep the doctor overrides in charge.
-unset APP_DIR SRC_DIR APP_USER || true
+unset APP_DIR APP_USER || true
 
 doctor() { bash "$REPO/scripts/doctor.sh" "$@"; }
 
@@ -217,9 +231,10 @@ want = {
     "updates": "pass",
     "reboot": "pass",
     "fedora": "pass",
-    "git-clean": "pass",
-    "git-branch": "pass",
-    "git-upstream": "pass",
+    "release": "pass",
+    "release-latest": "pass",
+    "cosign-lock": "pass",
+    "binary-only": "pass",
 }
 got = {c["name"]: c["status"] for c in doc["checks"]}
 for name, status in want.items():
@@ -311,9 +326,6 @@ keys = next(c for c in doc["checks"] if c["name"] == "env-keys")
 assert keys["status"] == "fail" and "AUTH_SIGNING_KEY" in keys["detail"]
 PY
 
-echo "== dirty checkout is a warning"
-printf 'x\n' > "$SRC/dirty"
-# restore a valid key so the only new signal is git
 cat > "$APP/.env.local" <<EOF
 AUTH_ADDR=127.0.0.1:9000
 AUTH_HOSTNAME=auth.example.com
@@ -323,45 +335,54 @@ AUTH_SIGNING_KEY=$SIGNING
 AUTH_MFA_KEY=$MFA
 EOF
 chmod 640 "$APP/.env.local"
-out="$(doctor --json)"
-assert_clean "$out"
-python3 - "$out" <<'PY'
-import json, sys
-doc = json.loads(sys.argv[1])
-git = next(c for c in doc["checks"] if c["name"] == "git-clean")
-assert git["status"] == "warn" and "dirty" in git["detail"], git
-PY
 
-echo "== fetch reports commits behind origin"
-git -C "$TMP/origin.git" symbolic-ref HEAD refs/heads/main
-git clone -q "$TMP/origin.git" "$TMP/ahead"
-git -C "$TMP/ahead" config user.email t@example.com
-git -C "$TMP/ahead" config user.name t
-git -C "$TMP/ahead" commit -q --allow-empty -m newer
-git -C "$TMP/ahead" push -q origin main
-out="$(doctor --json)" || true
-python3 - "$out" <<'PY'
+# expect NAME STATUS TEXT: the check has that status and its detail has TEXT.
+expect() {
+  local out
+  out="$(doctor --json)" || true
+  assert_clean "$out"
+  python3 - "$out" "$@" <<'PY'
 import json, sys
 doc = json.loads(sys.argv[1])
-git = next(c for c in doc["checks"] if c["name"] == "git-upstream")
-assert git["status"] == "warn", git
-assert git["detail"].startswith("not at origin/main"), git
-assert "auth update" in git["detail"]
+name, status, text = sys.argv[2:]
+c = next((c for c in doc["checks"] if c["name"] == name), None)
+assert c and c["status"] == status and text in c["detail"], (sys.argv[2:], c)
 PY
-[[ ! -e "$SRC/.git/FETCH_HEAD" ]]
+}
 
-echo "== detached HEAD at a release tag is accepted"
-git -C "$SRC" tag v2026.04.19.1
-git -C "$SRC" checkout -q --detach v2026.04.19.1
-out="$(doctor --json)" || true
-python3 - "$out" <<'PY'
-import json, sys
-doc = json.loads(sys.argv[1])
-branch = next(c for c in doc["checks"] if c["name"] == "git-branch")
-assert branch["status"] == "pass" and branch["detail"] == "on release v2026.04.19.1", branch
-PY
-git -C "$SRC" checkout -q main
-git -C "$SRC" tag -d v2026.04.19.1 >/dev/null
+echo "== an older release is a warning that names auth update"
+write_release v2026.04.19.1
+expect release pass "v2026.04.19.1"
+expect release-latest warn "v2026.04.19.2 is available (installed: v2026.04.19.1) — auth update"
+write_release v2026.04.19.2
+DOCTOR_API_DOWN=1 expect release-latest warn "could not read the latest release"
+
+echo "== a binary that is not the signed one fails"
+echo changed >> "$APP/bin/auth-admin"
+expect release fail "auth-admin in $APP/bin is not the signed v2026.04.19.2 binary"
+rm "$APP/bin/auth-admin"
+expect release fail "auth-admin"
+write_release v2026.04.19.2
+mv "$APP/release.json" "$TMP/release.json"
+expect release warn "auth update records it"
+mv "$TMP/release.json" "$APP/release.json"
+
+echo "== the cosign pin must be there"
+sed -i 's/^linux\/arm64 .*/linux\/arm64 none/' "$LIB/cosign.lock"
+expect cosign-lock fail "linux/arm64"
+rm "$LIB/cosign.lock"
+expect cosign-lock fail "cosign.lock is missing"
+cp "$REPO/scripts/cosign.lock" "$LIB/cosign.lock"
+
+echo "== a source checkout or a toolchain is a warning"
+mkdir "$TMP/auth-src"
+expect binary-only warn "sudo rm -rf $TMP/auth-src"
+rmdir "$TMP/auth-src"
+mkdir "$TMP/tools"
+printf '#!/bin/sh\n' > "$TMP/tools/node"; chmod 755 "$TMP/tools/node"
+expect binary-only warn "$TMP/tools/node"
+rm -r "$TMP/tools"
+expect binary-only pass "no source checkout, no go or node"
 
 echo "== reboot falls back to the installed kernel"
 cat > "$BIN/dnf" <<'EOF'
@@ -420,21 +441,13 @@ EOF
   chmod 640 "$APP/.env.local"
 }
 
-echo "== repairs run before units, and --check does not fetch"
+echo "== repairs run before units, and git is not used"
 awk '
   /^check_data$/ { if (!d) d = NR }
   /^check_unit / { if (!u) u = NR }
   END { exit !(d && u && d < u) }
 ' "$REPO/scripts/doctor.sh"
-if grep -q 'safe\.directory' "$REPO/scripts/doctor.sh"; then
-  echo "doctor must not set safe.directory" >&2
-  exit 1
-fi
-if grep -q 'git fetch' "$REPO/scripts/doctor.sh"; then
-  echo "doctor --check must not git fetch" >&2
-  exit 1
-fi
-grep -q 'ls-remote' "$REPO/scripts/doctor.sh"
+[[ ! -e "$DOCTOR_GIT_LOG" ]] || { cat "$DOCTOR_GIT_LOG" >&2; exit 1; }
 grep -q 'quick_check' "$REPO/scripts/doctor.sh"
 grep -q -- '-verify_hostname' "$REPO/scripts/doctor.sh"
 
@@ -692,24 +705,6 @@ assert svc["status"] == "warn" and "not enabled" in svc["detail"], svc
 PY
 unset AUTH_TARGET_WANTS
 
-echo "== git status failure is not a clean tree"
-cat > "$BIN/git" <<'EOF'
-#!/usr/bin/env bash
-for a in "$@"; do
-  [[ "$a" == fetch ]] && exit 99
-  [[ "$a" == status ]] && exit 7
-done
-exec /usr/bin/git "$@"
-EOF
-chmod 755 "$BIN/git"
-out="$(doctor --json)" || true
-python3 - "$out" <<'PY'
-import json, sys
-doc = json.loads(sys.argv[1])
-git = next(c for c in doc["checks"] if c["name"] == "git-clean")
-assert git["status"] == "warn" and "cannot inspect" in git["detail"], git
-PY
-
 echo "== chown and mkdir do not follow symlinks"
 # shellcheck disable=SC1090
 eval "$(sed -n '/^priv_chown()/,/^}/p' "$REPO/scripts/doctor.sh")"
@@ -742,26 +737,26 @@ priv_mkdir "$TMP/real-parent/newdir" "$TEST_USER" "$(id -gn)" 700
 
 echo "== installer replaces a symlink and refuses a symlink source"
 # shellcheck disable=SC1090
-eval "$(sed -n '/^install_root_script()/,/^}/p' "$REPO/scripts/bootstrap.sh")"
+eval "$(sed -n -e '/^layout_die()/p' -e '/^layout_install_file()/,/^}/p' "$REPO/scripts/lib/layout.sh")"
 printf '#!/bin/sh\necho installed\n' > "$TMP/cli-src"
 chmod 755 "$TMP/cli-src"
 ln -s "$TMP/cli-src" "$TMP/cli-link"
 mkdir -p "$TMP/prefix/bin"
 set +e
-install_root_script "$TMP/cli-link" "$TMP/prefix/bin/auth"
+layout_install_file "$TMP/cli-link" "$TMP/prefix/bin/auth"
 rc=$?
 set -e
 [[ "$rc" -ne 0 ]]
 [[ ! -e "$TMP/prefix/bin/auth" ]]
 printf 'original\n' > "$TMP/prefix/bin/original"
 ln -s "$TMP/prefix/bin/original" "$TMP/prefix/bin/auth"
-install_root_script "$TMP/cli-src" "$TMP/prefix/bin/auth"
+layout_install_file "$TMP/cli-src" "$TMP/prefix/bin/auth"
 [[ ! -L "$TMP/prefix/bin/auth" ]]
 [[ "$(cat "$TMP/prefix/bin/auth")" == *"installed"* ]]
 [[ "$(cat "$TMP/prefix/bin/original")" == original ]]
 mkdir -p "$TMP/prefix/bin/realdir"
 ln -sfn "$TMP/prefix/bin/realdir" "$TMP/prefix/bin/auth"
-install_root_script "$TMP/cli-src" "$TMP/prefix/bin/auth"
+layout_install_file "$TMP/cli-src" "$TMP/prefix/bin/auth"
 [[ ! -L "$TMP/prefix/bin/auth" && -f "$TMP/prefix/bin/auth" ]]
 [[ -z "$(find "$TMP/prefix/bin/realdir" -name '.install.*' -print -quit)" ]]
 

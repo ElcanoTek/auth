@@ -35,8 +35,15 @@ vendored Flag files under `internal/httpapi/static/flag/` are updated only with
 CI additionally runs gitleaks over the tree and full history,
 `go mod verify`, `go test -race`, govulncheck, ShellCheck over the install and
 operator scripts, and `scripts/test/install_test.sh` as root.
-`scripts/test/layout_test.sh` exercises the installed layout and is run
-manually with `sudo`.
+`scripts/test/layout_test.sh` exercises the installed layout, updates and
+rollbacks end to end and is run manually with `sudo` (or as root in a
+disposable Fedora container with Go).
+
+Files a production box needs (`deploy/`, the operator scripts, `scripts/lib/`)
+are embedded in `auth-admin` by [`boxfiles.go`](boxfiles.go); a new one must
+match its `go:embed` list. After changing `scripts/lib/release.sh` or
+`scripts/cosign.lock`, copy the change into [`install.sh`](install.sh), which
+carries both; `install_test.sh` fails while they differ.
 
 ## Interface translations
 

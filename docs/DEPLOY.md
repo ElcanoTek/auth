@@ -22,9 +22,13 @@ On a fresh Fedora box:
 curl -fsSL https://raw.githubusercontent.com/ElcanoTek/auth/main/install.sh | sudo bash
 ```
 
-That installs Git and CA certificates, clones `main` into `/opt/auth-src`, and
-hands off to the interactive bootstrap below. To inspect before running,
-download [`install.sh`](../install.sh) and execute it with `sudo bash`.
+That downloads the newest signed release from GitHub, verifies it
+([Signed releases](#signed-releases)), has the verified `auth-admin` write the
+operator files it carries, and hands off to the interactive bootstrap below.
+There is no `git clone`, nothing is compiled on the box, and no GitHub
+credential is needed. `sudo bash -s -- --tag vYYYY.MM.DD.N` installs a specific
+release. To inspect before running, download [`install.sh`](../install.sh) and
+execute it with `sudo bash`.
 
 `bootstrap.sh` is interactive by default. It asks for:
 
@@ -47,7 +51,7 @@ Plus a yes/no for "Set up Caddy with Let's Encrypt for this hostname?".
 Everything else — the `AUTH_SIGNING_KEY` keypair, the `auth` system user,
 `/opt/auth/data`, systemd unit, firewalld, Caddy — is handled for you.
 
-The script is idempotent. Re-running it preserves your `.env.local`,
+The script is idempotent. Re-running it (`sudo auth bootstrap`) preserves your `.env.local`,
 the SQLite file under `data/`, and the domain allowlist, then picks
 up where it left off.
 
@@ -56,9 +60,10 @@ up where it left off.
 Every prompt honors an `AUTH_BOOTSTRAP_*` env var. Set
 `AUTH_BOOTSTRAP_NON_INTERACTIVE=1` and the installer runs hands-off (a
 client bundle is optional: leave `AUTH_BOOTSTRAP_CLIENT_CONFIG` unset for the
-default look):
+default look). Download the installer first, then:
 
 ```bash
+curl -fsSLO https://raw.githubusercontent.com/ElcanoTek/auth/main/install.sh
 sudo env \
   AUTH_BOOTSTRAP_NON_INTERACTIVE=1 \
   AUTH_BOOTSTRAP_HOSTNAME="auth.example.com" \
@@ -71,7 +76,7 @@ sudo env \
   AUTH_BOOTSTRAP_USE_LETSENCRYPT=y \
   AUTH_BOOTSTRAP_LE_EMAIL="ops@example.com" \
   AUTH_BOOTSTRAP_SENDGRID_API_KEY="$SENDGRID_KEY" \
-  bash /opt/auth-src/scripts/bootstrap.sh
+  bash install.sh
 ```
 
 Read the SendGrid key into `SENDGRID_KEY` first with `read -rs SENDGRID_KEY`
@@ -90,8 +95,11 @@ sudo env \
   AUTH_BOOTSTRAP_SETUP_CADDY=y \
   AUTH_BOOTSTRAP_USE_LETSENCRYPT=y \
   AUTH_BOOTSTRAP_LE_EMAIL="ops@example.com" \
-  bash /opt/auth-src/scripts/bootstrap.sh
+  bash install.sh
 ```
+
+On a box that already runs Auth, end either command with `auth bootstrap`
+instead of `bash install.sh`.
 
 `AUTH_BOOTSTRAP_HOSTNAME` and, in magic mode, the cookie domain are required;
 a missing `AUTH_BOOTSTRAP_LOGIN_MODE` means `password` on a fresh box, a
@@ -100,9 +108,9 @@ hostname Caddy and Let's Encrypt are set up unless
 `AUTH_BOOTSTRAP_SETUP_CADDY=n` / `AUTH_BOOTSTRAP_USE_LETSENCRYPT=n`. Add
 `AUTH_BOOTSTRAP_CLIENT_CONFIG="https://github.com/<org>/<client>-config.git"`
 and `AUTH_BOOTSTRAP_BRAND_NAME="Northwind"` for a branded install (the box
-needs a read-only credential for that repository first, see "Branding from
-the client bundle"). The `AUTH_SIGNING_KEY` keypair is auto-generated regardless —
-if you want to pin one (e.g. to keep the same key across a rebuild),
+needs git and a read-only credential for that repository first, see "Branding
+from the client bundle"). The `AUTH_SIGNING_KEY` keypair is auto-generated regardless —
+if you want to pin one (e.g. to keep the same key on a new box),
 pre-set `AUTH_SIGNING_KEY` in the environment before invocation; the
 bootstrap derives and prints the matching public key either way.
 
@@ -138,16 +146,24 @@ fix. `AUTH_KEEP_SSH_PASSWORDS=1` skips the step; a box without sshd or
 
 ## What you get
 
-- `/opt/auth/` — source tree, built binaries, and the SQLite file
-  under `data/state.db`.
-- Dedicated `auth` system user, `nologin` shell. It owns only `data/`
-  (and a build cache); everything root runs is root-owned. See
+- `/opt/auth/` — the two binaries in `bin/`, the signed `release.json` that
+  names them, `.env.local`, and the SQLite file under `data/state.db`.
+- Dedicated `auth` system user, `nologin` shell. It owns only `data/`;
+  everything root runs is root-owned. See
   [File ownership](#file-ownership).
 - Two systemd units:
   - `auth-server.service` — the Go service on `127.0.0.1:9000`.
   - `auth.target` — one-liner for "bring this up/down".
 - `/usr/local/bin/auth` — operator CLI for domain/user management
-  and service control.
+  and service control — and `/usr/local/lib/auth/`, the scripts behind it
+  (`update.sh`, `doctor.sh`, `bootstrap.sh`, `lib/`), the `cosign.lock` pin,
+  the systemd units, Caddyfile and motd in `deploy/`, and
+  `env.local.example`. Every release's `auth-admin` carries its own copy
+  (`auth-admin extract-deploy <dir>` writes it), so they always match the
+  installed binaries.
+
+There is no source checkout and no Go or Node on the box; `auth doctor`
+reports either as a warning.
 - Optional: Caddy at `80/443` with automatic Let's Encrypt.
 
 ## File ownership
@@ -160,12 +176,13 @@ the new `update.sh` runs; see [Upgrading](#upgrading)):
 
 | Path | Owner | Mode | Why |
 |---|---|---|---|
-| `/opt/auth/` and the synced source, `scripts/`, `deploy/`, `docs/` | `root:root` | `0755` / `go-w` | root sources `scripts/lib/*.sh` and runs `scripts/update.sh` from here |
+| `/opt/auth/` | `root:root` | `0755` | holds only what is listed here |
 | `/opt/auth/bin/auth-server`, `auth-admin` | `root:root` | `0755` | the service and the CLI execute them |
+| `/opt/auth/release.json` | `root:root` | `0644` | the verified manifest of the installed release; `auth update` compares versions with it and `auth doctor` checks both binaries against it |
+| `/usr/local/bin/auth`, `/usr/local/lib/auth/` | `root:root` | `go-w` | root runs the CLI, `update.sh`, `doctor.sh` and `bootstrap.sh` and sources `lib/*.sh` from here |
 | `/opt/auth/.env.local` | `root:auth` | `0640` | root writes it (`auth env edit`), the service reads it through the group |
 | `/opt/auth/data/` | `auth:auth` | `0700` | the only place the service writes: `state.db` and `backups/` |
-| `/var/cache/auth-release/` | `root:root` | `0700` | pinned `cosign` binary (`scripts/cosign.lock`) for signed release verification |
-| `/var/cache/auth-build/` | `auth:auth` | `0700` | Go caches for `--from-source` unprivileged builds |
+| `/var/cache/auth-release/` | `root:root` | `0700` | the pinned `cosign` (`cosign.lock`) and the 5 newest verified releases, for a rollback |
 | `/opt/auth-client/` (bundle checkout) | `root:root` | `go-w` | root pulls it with hooks disabled; a service-writable `.git/hooks` would run as root at the next pull |
 
 `AUTH_DATA_DIR` may stay at `/opt/auth/data` or point outside `/opt/auth`.
@@ -173,18 +190,12 @@ An outside directory is never created or claimed by the installer (the
 setting comes from a file the service user could once write): it must
 already exist, owned by `auth`, under root-owned parents, and the unit needs
 a drop-in adding it to `ReadWritePaths`. Any other path inside `/opt/auth`
-is refused, because the source sync and the ownership pass could not
-protect it.
+is refused, because the ownership pass could not protect it.
 
-By default, bootstrap and `auth update` download the signed release binaries
+Bootstrap and `auth update` download the signed release binaries
 (`auth-server` and `auth-admin`) into a root-private `0700` staging directory,
-verify `SHA256SUMS`, `release.json`, and both binaries with the pinned `cosign`
-build (`scripts/cosign.lock`) against the GitHub Actions OIDC identity for
-`ElcanoTek/auth`'s release workflow on `main`, and install the verified
-binaries as `root:root 0755` — no Go toolchain is needed on the box. When
-`--from-source` (`AUTH_FROM_SOURCE=1`) is passed, builds run as `auth` in a
-throwaway staging copy with `/var/cache/auth-build/`, and root installs the
-result. `auth user|domain|app|audit|mfa|keygen|pubkey` and
+verify them as described under [Signed releases](#signed-releases), and install
+the binaries as `root:root 0755`. `auth user|domain|app|audit|mfa|keygen|pubkey` and
 `auth backup` run `auth-admin` and `sqlite3` as `auth` (root reads
 `.env.local` and passes the needed settings through the environment, never
 on a command line), so the database never acquires root-owned files.
@@ -987,7 +998,8 @@ that token is rotated, replace it in `/root/.git-credentials` on the auth
 host; until then `auth update` reports that the bundle did not fast-forward
 and keeps serving the last checkout, so branding is stale but sign-in is
 unaffected. The bundle must live outside `/opt/auth` (bootstrap and update
-refuse a path inside it), because the source sync runs `rsync --delete` there.
+refuse a path inside it), which holds only the installation. Git is on the box
+for this bundle alone; without a git bundle it is not needed.
 
 ## Domain management (magic mode only)
 
@@ -1131,62 +1143,103 @@ key; in-flight lockouts reset at rotation.
 
 ## Upgrading
 
-### Signed binary releases and `--from-source`
+### Signed releases
 
 Every commit on `main` that passes the full CI gate is tagged `vYYYY.MM.DD.N`
 by `.github/workflows/release.yml`, compiled as static `linux/amd64` and
 `linux/arm64` binaries (`CGO_ENABLED=0`), and signed with keyless Sigstore OIDC
-(`cosign sign-blob --bundle`). Production boxes (`bootstrap.sh`, `auth update`,
-`auth rebuild`) download and verify the signed release artifacts using the
-`cosign` digest pinned in `scripts/cosign.lock` and do **not** require Go on
-the host.
+(`cosign sign-blob --bundle`). Boxes install these releases and nothing else;
+`--from-source` and `auth rebuild` no longer exist.
 
-When `--from-source` (`AUTH_FROM_SOURCE=1`) is passed (or in CI), the `go 1.27.x`
-line in `go.mod` names the exact Go patch release the service is built with,
-and `GOTOOLCHAIN=auto` downloads that toolchain on first source build. That
-line is where standard-library security fixes land: when govulncheck reports
-advisories fixed in a newer Go patch, bump it, run the checks, merge, and the
-next signed release (and `--from-source` build) carries it.
+The repository is public, so the installer, `sudo auth bootstrap` and
+`auth update` read the newest release from
+`https://api.github.com/repos/ElcanoTek/auth/releases` and download its files
+over HTTPS without a token or ssh key. Before anything is used they check that:
 
+1. the `cosign` they run is the build pinned by SHA-256 in `cosign.lock`;
+2. `SHA256SUMS` is signed by this repository's release workflow on `main`;
+3. `release.json` matches `SHA256SUMS`, names the requested tag, and agrees
+   with it on both binaries;
+4. `auth-server` and `auth-admin` match those digests, and each carries its
+   own valid signature by the same workflow.
+
+A failure of any check stops the run with the box unchanged; there is no
+unverified fallback. If the box shares an address that exhausts GitHub's
+anonymous API limit, set `GITHUB_TOKEN` (or `GH_TOKEN`) for the command: it is
+sent to `api.github.com` only, never on a command line and never to the hosts
+the files come from. `--tag` avoids the API altogether.
+
+The `go` line in `go.mod` names the exact Go patch release CI builds with.
+That line is where standard-library security fixes land: when govulncheck
+reports advisories fixed in a newer Go patch, bump it, run the checks, merge,
+and the next signed release carries it.
+
+### Updating a box
 
 ```bash
 sudo auth update
 ```
 
-That runs `scripts/update.sh`, which:
+That runs `/usr/local/lib/auth/update.sh`, which:
 
-1. Takes an exclusive lock so two updates can't run at once, then
-   `git fetch --tags`-es in `/opt/auth-src`, resolves the latest published
-   release tag (or `--tag vYYYY.MM.DD.N`), verifies its signed `release.json`
-   manifest against the tag's commit before moving the checkout, shows the
-   incoming commits, and asks for confirmation (self-re-executing if
-   `scripts/update.sh` or its libraries changed).
-2. Downloads and verifies the signed `auth-server` and `auth-admin` binaries
-   (or builds from source when `--from-source` is passed) in a private staging
-   dir and validates the live `.env.local` with `-check-config` — if verification,
-   staging, or config validation fails, the running install is untouched.
-3. Snapshots the live binaries, systemd units, and CLI, then stops the
-   service briefly, swaps the new release in place, and restarts.
+1. Takes an exclusive lock so two updates can't run at once, finds the latest
+   published release (or takes `--tag vYYYY.MM.DD.N`), refuses one older than
+   the deployed release (`/opt/auth/release.json`) unless `--allow-downgrade`
+   is given, and asks for confirmation.
+2. Downloads and verifies the release in a private staging directory, has the
+   verified `auth-admin` write its operator files there, and validates the live
+   `.env.local` with the new binary's `-check-config` — if any of that fails,
+   the running install is untouched.
+3. Snapshots the database, the live binaries, `release.json`, the systemd
+   units and the operator files, then stops the service briefly, swaps the new
+   release in, and restarts.
 4. Health-checks `/healthz`. **If the new release fails to start or come up
-   healthy, it automatically rolls back** — restoring the previous
-   binaries + units + CLI and leaving the service healthy on the old
+   healthy, it automatically rolls back** — restoring everything it
+   snapshotted except the database, and leaving the service healthy on the old
    version. The journalctl pointer it prints is for *investigating* the
    bad release, not manual recovery. (Only if the rollback _itself_ also
    fails `/healthz` does it stop and ask for manual recovery.)
-5. Re-installs the login banner (`/etc/motd`) from `deploy/motd` when it
-   differs. Bootstrap installs it too, replacing whatever the image shipped.
+5. Re-installs the login banner (`/etc/motd`) when it differs, and removes the
+   source copy that older versions kept under `/opt/auth`.
 
-Step 5 also runs when there is nothing new to deploy, so a plain
-`auth update` brings an existing box's banner in line.
+When the newest release is already deployed, `auth update` checks both
+binaries against `release.json` (and reinstalls them if they differ), then puts
+the operator files and the banner back to that release's own.
 
 Your `.env.local`, the SQLite file, and the domain allowlist all
 live outside the paths `update.sh` replaces.
 
-> **First update after adopting the root-owned layout (2026-09):** do not use
-> the installed `auth` wrapper for this one step. On a box installed before
-> this release the wrapper and the installed `update.sh` are the very files
-> the service user could write, so the migration must run the new script from
-> the root-owned source checkout directly:
+### First update of a box with a source checkout
+
+Boxes installed before binary-only releases have a git checkout at
+`/opt/auth-src` and a copy of the source in `/opt/auth`. Update them the usual
+way, once:
+
+```bash
+sudo auth update
+sudo auth doctor                  # release, cosign-lock and binary-only checks
+sudo rm -rf /opt/auth-src         # nothing uses it any more
+```
+
+The installed (old) script verifies the release and moves `/opt/auth-src` to
+its tag as it always did, then hands over to the new script there, which
+installs `/usr/local/lib/auth/` and removes the source copy and Go caches once
+the new release is healthy. `auth doctor` reminds you while `/opt/auth-src`
+still exists. If that box has Go only for `--from-source`, remove it too.
+
+If this first run fails after the hand-over, the old release is running again
+but the old script would now report "nothing to update". Retry with the command
+the run prints:
+
+```bash
+sudo bash /opt/auth-src/scripts/update.sh
+```
+
+> **A box from before the root-owned layout (2026-09)**, where the service user
+> owned `/opt/auth`: do not start this update with the installed `auth` wrapper,
+> because the service user could have written it. Run the new script from the
+> root-owned checkout instead; it migrates the ownership (and re-clones a client
+> bundle the service user could write) in the same run:
 >
 > ```bash
 > # the checkout, everything in it and every directory above it must be
@@ -1194,31 +1247,23 @@ live outside the paths `update.sh` replaces.
 > stat -c '%U %a %n' / /opt /opt/auth-src                              # root, 755 (or stricter)
 > sudo find /opt/auth-src \( ! -user root -o -perm /022 -o -type l \) | head   # must print nothing
 > cd /opt/auth-src && sudo git -c core.hooksPath=/dev/null pull --ff-only
-> sudo env AUTH_UPDATE_NO_PULL=1 bash scripts/update.sh
+> sudo bash scripts/update.sh
 > sudo auth env check                               # reports the layout
 > ```
 >
-> If either command shows anything else, fix it first (`sudo chown -R
-> root:root /opt/auth-src && sudo chmod -R go-w /opt/auth-src`, remove any
-> symlink) or re-clone the repository as root.
->
-> The script verifies the checkout is root's alone before it sources
-> anything, migrates the tree (and a client bundle checkout, which is
-> re-cloned from its remote if the service user could write it) and
-> re-installs binaries, units and the wrapper root-owned. `auth-admin` runs
-> as the service user from then on; a root-owned `state.db-wal` or `-shm`
-> left by an earlier root-run CLI is reclaimed for the service by the
-> migration.
+> If either check shows anything else, fix it first (`sudo chown -R root:root
+> /opt/auth-src && sudo chmod -R go-w /opt/auth-src`, remove any symlink).
 
-> **First update after adopting the auto-rollback release:** `auth update`
-> runs the `update.sh` already installed under `/opt/auth`, and the new
-> script only lands there *after* a successful swap. So the first
-> `auth update` that pulls this release still runs the old, no-rollback
-> script; auto-rollback applies from the next update onward. To get
-> rollback on that first upgrade too, pull first and then force a rebuild
-> with the freshly-pulled script (a plain `update.sh` would see HEAD as
-> already current and no-op):
-> `cd /opt/auth-src && sudo git pull --ff-only && sudo env AUTH_UPDATE_NO_PULL=1 bash scripts/update.sh`.
+### Reinstalling the operator files
+
+If `/usr/local/bin/auth` or `/usr/local/lib/auth/` is damaged or missing, the
+installed `auth-admin` still carries both:
+
+```bash
+sudo /opt/auth/bin/auth-admin extract-deploy /root/auth-files
+sudo bash /root/auth-files/update.sh
+sudo rm -r /root/auth-files
+```
 
 ### Non-interactive update
 
@@ -1229,8 +1274,8 @@ sudo env AUTH_UPDATE_YES=1 auth update
 ```
 
 The wrapper forwards only known update control flags (`AUTH_UPDATE_YES`,
-`AUTH_UPDATE_NO_PULL`, `AUTH_FROM_SOURCE`, `AUTH_UPDATE_TAG`,
-`AUTH_UPDATE_ALLOW_DOWNGRADE`) across its internal `sudo` boundary; it
+`AUTH_UPDATE_TAG`, `AUTH_UPDATE_ALLOW_DOWNGRADE`, and the optional
+`GITHUB_TOKEN`/`GH_TOKEN`) across its internal `sudo` boundary; it
 deliberately does not preserve arbitrary caller environment variables.
 
 ### Rolling back
@@ -1241,25 +1286,22 @@ If a bad update slipped through, roll back to the previous signed release tag:
 sudo auth update --tag vYYYY.MM.DD.N --allow-downgrade
 ```
 
-GitHub retains the newest 20 published release objects, while each host caches
-its 5 most recently installed verified release bundles under
-`/var/cache/auth-release/releases` so `sudo auth rebuild` and rolling back to
-the host's previous release work even after GitHub prunes older release
-assets. To roll back to an uncached release older than the newest 20 published
-releases (or to an arbitrary untagged commit), build from source (requires Go
-on the host):
+GitHub retains the newest 20 published release objects, while each host keeps
+its 5 newest verified releases under `/var/cache/auth-release/releases`, so
+rolling back to the host's previous release works even after GitHub prunes it.
+The kept copy is verified again before it is installed. A release that is in
+neither place cannot be installed: revert the change on `main` and let CI
+publish a new release.
 
-```bash
-cd /opt/auth-src
-sudo git checkout <pre-update-sha>      # rewind to known-good commit
-sudo auth rebuild --from-source         # compile from source + restart at that commit
-```
+Rolling back to a release from before binary-only installs replaces the two
+binaries only: the operator files and systemd units stay as they are, so
+`auth update` keeps working.
 
 > **Don't run a plain `auth update` after a manual rollback** — it would
 > advance to the latest published release again.
 
-`update.sh` prints the roll-back command in its final status card,
-naming the previous release tag (or commit SHA for `--from-source`).
+`update.sh` prints the roll-back command, naming the previous release, in its
+final status card.
 
 > **Administrators on email codes.** Releases before administrator email
 > two-factor ignore an administrator's email factor yet still see it as the
@@ -1411,7 +1453,7 @@ blocks; concatenate them:
 
 ```caddy
 { ... }                       # ONE global options block, first in the file
-auth.example.com { ... }      # block from /opt/auth/deploy/Caddyfile
+auth.example.com { ... }      # block from /usr/local/lib/auth/deploy/Caddyfile
 app.example.com { ... }       # block from the other service's Caddyfile
 ```
 
@@ -1586,10 +1628,10 @@ authoritative identity. Make sure your app code reads
 ```bash
 sudo systemctl disable --now auth.target auth-server.service 2>/dev/null || true
 sudo rm /etc/systemd/system/{auth-server.service,auth.target}
-sudo rm -f /usr/local/bin/auth
+sudo rm -rf /usr/local/bin/auth /usr/local/lib/auth /var/cache/auth-release
 sudo systemctl daemon-reload
 sudo userdel -r auth 2>/dev/null || true
-sudo rm -rf /opt/auth /opt/auth-src
+sudo rm -rf /opt/auth
 ```
 
 If you also want to remove the Caddy block for `auth.example.com`,

@@ -11,6 +11,7 @@ Elcano Auth: the sign-in service for this client's apps (Go + SQLite).
   logs      auth logs
   update    auth update
   users     auth user list
+  setup     sudo auth bootstrap
   more      auth --help
 
-  unit auth-server.service
+  unit auth-server.service · signed releases only, nothing is built here
