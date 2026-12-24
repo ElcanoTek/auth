@@ -8,7 +8,7 @@
 #                               data directory to auth:auth 0700, and start
 #                               an inactive auth-server (caddy only if enabled)
 #
-# Secret values are never printed. Doctor does not pull git, upgrade
+# Secret values are never printed. Doctor does not install a release, upgrade
 # packages, edit Caddy, reboot, or create a database. Exit 1 when any
 # check failed, 2 on a bad flag. --check together with --repair is refused.
 set -euo pipefail
@@ -16,7 +16,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 APP_DIR="${AUTH_APP_DIR:-${APP_DIR:-/opt/auth}}"
-SRC_DIR="${AUTH_SRC_DIR:-${SRC_DIR:-/opt/auth-src}}"
+LIB_DIR="${AUTH_LIB_DIR:-/usr/local/lib/auth}"
+LEGACY_SRC="${AUTH_LEGACY_SRC:-/opt/auth-src}" # the checkout older versions updated from
+TOOLCHAIN_PATH="${AUTH_TOOLCHAIN_PATH:-$PATH:/usr/local/go/bin:/usr/local/bin:/usr/bin}"
 ENV_FILE="${AUTH_ENV_FILE:-$APP_DIR/.env.local}"
 APP_USER="${AUTH_APP_USER:-${APP_USER:-auth}}"
 SERVICE="${AUTH_SERVICE:-auth-server.service}"
@@ -24,10 +26,6 @@ UPDATE_CMD="auth update"
 CADDYFILE="${AUTH_CADDYFILE:-/etc/caddy/Caddyfile}"
 OS_RELEASE="${AUTH_OS_RELEASE:-/etc/os-release}"
 FEDORA_FEED="https://fedoraproject.org/releases.json"
-
-if [[ ! -d "$SRC_DIR/.git" && -d "$SCRIPT_DIR/../.git" ]]; then
-  SRC_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-fi
 
 REPAIR=0
 JSON=0
@@ -49,7 +47,7 @@ auth doctor — read-only box diagnosis (safe repairs only with --repair)
                              mode 640, chown/chmod the data directory to the
                              service user mode 700, and start auth-server if
                              it is installed but inactive. Starts caddy only
-                             when that unit is enabled. Does not pull,
+                             when that unit is enabled. Does not update,
                              upgrade, reboot, or create state.db.
 
 Exit 1 if any check failed. Warnings leave the exit status 0. Secret
@@ -262,7 +260,7 @@ sys.stdout.write("\n")
     printf 'Doctor: %d pass, %d warn, %d fail (%d repaired).\n' \
       "$n_pass" "$n_warn" "$n_fail" "$n_fixed"
   else
-    printf 'Doctor: %d pass, %d warn, %d fail. Read-only; the checkout was not changed.\n' \
+    printf 'Doctor: %d pass, %d warn, %d fail. Read-only; nothing was changed.\n' \
       "$n_pass" "$n_warn" "$n_fail"
   fi
 }
@@ -577,7 +575,7 @@ check_caddy_http3() {
   if protocols="$(caddy_global_protocols "$CADDYFILE")" && [[ ! "$protocols" =~ (^|[[:space:]])h3([[:space:]]|$) ]]; then
     add pass caddy-http3 "Caddy serves HTTP/1.1 and HTTP/2 only (UDP 443 stays closed)"
   else
-    add warn caddy-http3 "Caddy advertises HTTP/3 but the firewall opens only TCP 443; add 'servers { protocols h1 h2 }' to the global options block of $CADDYFILE, then caddy validate and systemctl reload caddy (see deploy/Caddyfile)"
+    add warn caddy-http3 "Caddy advertises HTTP/3 but the firewall opens only TCP 443; add 'servers { protocols h1 h2 }' to the global options block of $CADDYFILE, then caddy validate and systemctl reload caddy (see $LIB_DIR/deploy/Caddyfile)"
   fi
 }
 
@@ -796,8 +794,6 @@ print(max(nums))' 2>/dev/null || true)"
   fi
 }
 
-# Never disable Git's ownership check. A service-owned checkout can set
-# core.fsmonitor; running that as root is code execution. Inspect as the owner.
 # Read-only. Vultr's cloud-init turns SSH password login on; bootstrap writes
 # /etc/ssh/sshd_config.d/01-no-password-login.conf to turn it off. sshd -T
 # needs root (host keys), so a non-root doctor, or a box without sshd, skips it.
@@ -812,135 +808,94 @@ check_sshd() {
   fi
 }
 
-gitc() {
-  local owner
-  if [[ $EUID -eq 0 ]]; then
-    owner="$(stat -c '%U' "$SRC_DIR" 2>/dev/null || true)"
-    if [[ -n "$owner" && "$owner" != root ]]; then
-      runuser -u "$owner" -- git -C "$SRC_DIR" "$@"
-      return
-    fi
-  fi
-  git -C "$SRC_DIR" "$@"
-}
-
-# Keep core.sshCommand (deploy key and known_hosts) and only add timeouts.
-# GIT_SSH_COMMAND replaces that command entirely, so it must include it.
-git_ssh_command() {
-  local base
-  base="$(gitc config --get core.sshCommand 2>/dev/null || true)"
-  base="${base//$'\n'/ }"
-  base="${base#"${base%%[![:space:]]*}"}"
-  base="${base%"${base##*[![:space:]]}"}"
-  [[ -n "$base" ]] || base="ssh"
-  case "$base" in
-    *BatchMode*) ;;
-    *) base="$base -o BatchMode=yes" ;;
-  esac
-  case "$base" in
-    *ConnectTimeout*) ;;
-    *) base="$base -o ConnectTimeout=5" ;;
-  esac
-  printf '%s' "$base"
-}
-
-gitc_timeout() {
-  local secs="$1"
-  shift
-  local owner
-  if [[ $EUID -eq 0 ]]; then
-    owner="$(stat -c '%U' "$SRC_DIR" 2>/dev/null || true)"
-    if [[ -n "$owner" && "$owner" != root ]]; then
-      if [[ -n "${GIT_SSH_COMMAND:-}" ]]; then
-        timeout "$secs" runuser -u "$owner" -- env \
-          "GIT_TERMINAL_PROMPT=${GIT_TERMINAL_PROMPT:-0}" \
-          "GIT_SSH_COMMAND=${GIT_SSH_COMMAND}" \
-          git -C "$SRC_DIR" "$@"
-      else
-        timeout "$secs" runuser -u "$owner" -- git -C "$SRC_DIR" "$@"
-      fi
-      return
-    fi
-  fi
-  timeout "$secs" git -C "$SRC_DIR" "$@"
-}
-
-check_git() {
-  local dirty branch counts behind ahead fetch_rc dirty_rc remote_sha head_sha
-  if [[ ! -d "$SRC_DIR/.git" ]]; then
-    add warn git-clean "no git checkout at $SRC_DIR (auth update needs it)"
-    add warn git-branch "no git checkout at $SRC_DIR"
-    add warn git-upstream "no git checkout at $SRC_DIR; doctor does not fetch or pull"
+# The release bin/ came from, and that both binaries are still its bytes.
+# release.json was verified (cosign) when it was installed and is root's.
+check_release() {
+  local json="$APP_DIR/release.json" tag arch bin want bad=()
+  if [[ "$HAVE_RELEASE_LIB" != 1 ]]; then
+    add warn release "$SCRIPT_DIR/lib/release.sh is missing; run $UPDATE_CMD"
     return
   fi
-  dirty_rc=0
-  dirty="$(gitc status --porcelain 2>/dev/null)" || dirty_rc=$?
-  if [[ "$dirty_rc" -ne 0 ]]; then
-    add warn git-clean "cannot inspect $SRC_DIR (git status exited $dirty_rc)"
-  elif [[ -n "$dirty" ]]; then
-    add warn git-clean "checkout at $SRC_DIR is dirty; auth update will refuse"
+  if [[ -L "$json" || ! -f "$json" ]]; then
+    add warn release "no $json, so the installed release is unknown; $UPDATE_CMD records it"
+    return
+  fi
+  tag="$(auth_release_json_field "$json" tag)"
+  if ! auth_release_is_tag "$tag" || ! arch="$(auth_release_arch 2>/dev/null)"; then
+    add fail release "$json does not name a release — $UPDATE_CMD"
+    return
+  fi
+  for bin in auth-server auth-admin; do
+    want="$(auth_release_json_sha "$json" "$bin-linux-$arch")"
+    [[ -n "$want" && "$(sha256sum "$APP_DIR/bin/$bin" 2>/dev/null | awk '{print $1}')" == "$want" ]] || bad+=("$bin")
+  done
+  if [[ ${#bad[@]} -gt 0 ]]; then
+    add fail release "${bad[*]} in $APP_DIR/bin is not the signed $tag binary — $UPDATE_CMD reinstalls it"
+    return
+  fi
+  add pass release "signed release $tag; both binaries match it"
+  check_latest_release "$tag"
+}
+
+check_latest_release() {
+  local tag="$1" latest
+  # In a child shell, so that one timeout covers every retry.
+  # shellcheck disable=SC2016
+  latest="$(timeout 20 bash -c '. "$1" && auth_release_latest_tag' _ "$SCRIPT_DIR/lib/release.sh" 2>/dev/null || true)"
+  if [[ -z "$latest" ]]; then
+    add warn release-latest "could not read the latest release from GitHub"
+  elif auth_release_older "$tag" "$latest"; then
+    add warn release-latest "$latest is available (installed: $tag) — $UPDATE_CMD"
   else
-    add pass git-clean "clean at $SRC_DIR"
-  fi
-  branch="$(gitc rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  if [[ "$branch" == "main" ]]; then
-    add pass git-branch "on main"
-  elif [[ -n "$branch" && "$branch" != "HEAD" ]]; then
-    add warn git-branch "on $branch, not main"
-  else
-    local rel_tag
-    rel_tag="$(gitc describe --tags --exact-match --match 'v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]*' HEAD 2>/dev/null || true)"
-    if [[ "$rel_tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]]; then
-      add pass git-branch "on release $rel_tag"
-    else
-      add warn git-branch "detached HEAD at $SRC_DIR, not main"
-    fi
-  fi
-  # ls-remote does not write FETCH_HEAD or remote-tracking refs, so --check
-  # cannot change the checkout. A missing object locally still reports drift.
-  fetch_rc=0
-  remote_sha="$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$(git_ssh_command)" gitc_timeout 10 ls-remote origin refs/heads/main 2>/dev/null)" || fetch_rc=$?
-  remote_sha="${remote_sha%%$'\t'*}"
-  remote_sha="${remote_sha%% *}"
-  if [[ "$fetch_rc" -ne 0 || ! "$remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
-    add warn git-upstream "could not reach origin"
-    return
-  fi
-  head_sha="$(gitc rev-parse HEAD 2>/dev/null || true)"
-  if [[ "$head_sha" == "$remote_sha" ]]; then
-    add pass git-upstream "level with origin/main"
-    return
-  fi
-  if ! gitc cat-file -e "${remote_sha}^{commit}" >/dev/null 2>&1; then
-    add warn git-upstream "not at origin/main (${remote_sha:0:12}); $UPDATE_CMD"
-    return
-  fi
-  counts="$(gitc rev-list --left-right --count "${remote_sha}...HEAD" 2>/dev/null || true)"
-  counts="${counts//$'\t'/ }"
-  # shellcheck disable=SC2086
-  read -r behind ahead <<<"$counts"
-  if [[ ! "$behind" =~ ^[0-9]+$ || ! "$ahead" =~ ^[0-9]+$ ]]; then
-    add warn git-upstream "could not reach origin"
-    return
-  fi
-  if [[ "$behind" -eq 0 && "$ahead" -eq 0 ]]; then
-    add pass git-upstream "level with origin/main"
-  elif [[ "$behind" -gt 0 && "$ahead" -eq 0 ]]; then
-    if [[ "$behind" -eq 1 ]]; then
-      add warn git-upstream "1 commit behind — $UPDATE_CMD"
-    else
-      add warn git-upstream "$behind commits behind — $UPDATE_CMD"
-    fi
-  elif [[ "$ahead" -gt 0 && "$behind" -eq 0 ]]; then
-    add warn git-upstream "$ahead commits ahead of origin/main"
-  else
-    add warn git-upstream "diverged from origin/main ($behind behind, $ahead ahead)"
+    add pass release-latest "$tag is the latest release"
   fi
 }
 
-assert_root_may_run "${BASH_SOURCE[0]}" "$SCRIPT_DIR/lib/envfile.sh" || exit 1
+# auth update refuses every download without its pinned verifier.
+check_cosign_lock() {
+  local lock="$LIB_DIR/cosign.lock" key bad=()
+  if [[ -L "$lock" || ! -f "$lock" ]]; then
+    add fail cosign-lock "$lock is missing; auth update cannot verify a release — see docs/DEPLOY.md, Upgrading"
+    return
+  fi
+  grep -qE '^version v[0-9]+\.[0-9]+\.[0-9]+$' "$lock" || bad+=(version)
+  for key in linux/amd64 linux/arm64; do
+    grep -qE "^${key} [0-9a-f]{64}\$" "$lock" || bad+=("$key")
+  done
+  if [[ ${#bad[@]} -gt 0 ]]; then
+    add fail cosign-lock "$lock has no valid ${bad[*]}; auth update cannot verify a release"
+  else
+    add pass cosign-lock "$lock pins cosign $(awk '$1 == "version" {print $2}' "$lock")"
+  fi
+}
+
+# Auth installs signed release binaries: a source checkout or a compiler on
+# the box is unused attack surface.
+check_binary_only() {
+  local tool path tools=()
+  if [[ -e "$LEGACY_SRC" || -L "$LEGACY_SRC" ]]; then
+    add warn binary-only "$LEGACY_SRC is left over from source installs and unused: sudo rm -rf $LEGACY_SRC"
+    return
+  fi
+  for tool in go node; do
+    if path="$(PATH="$TOOLCHAIN_PATH" type -P "$tool")"; then tools+=("$path"); fi
+  done
+  if [[ ${#tools[@]} -gt 0 ]]; then
+    add warn binary-only "build toolchain on the box: ${tools[*]}. Auth does not use it; remove it unless something else here does"
+  else
+    add pass binary-only "no source checkout, no go or node"
+  fi
+}
+
+assert_root_may_run "${BASH_SOURCE[0]}" "$SCRIPT_DIR/lib/envfile.sh" "$SCRIPT_DIR/lib/release.sh" || exit 1
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib/envfile.sh"
+HAVE_RELEASE_LIB=0
+if [[ -f "$SCRIPT_DIR/lib/release.sh" ]]; then
+  # shellcheck disable=SC1091
+  . "$SCRIPT_DIR/lib/release.sh"
+  HAVE_RELEASE_LIB=1
+fi
 # Doctor's reader matches the server (whitespace around =, trailing comments).
 # The sourced env_get does not, and the env file must never be executed.
 env_get() {
@@ -1009,6 +964,8 @@ check_updates
 check_reboot
 check_fedora
 check_sshd
-check_git
+check_release
+check_cosign_lock
+check_binary_only
 print_report
 exit "$(( n_fail > 0 ))"

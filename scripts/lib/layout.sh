@@ -1,35 +1,42 @@
 #!/usr/bin/env bash
 # scripts/lib/layout.sh — the ownership model of an installed auth tree.
 #
-# Sourced (as root) by bootstrap.sh and update.sh. The rule is that the
-# service user owns only what it must write, and root owns everything root
-# executes or sources:
+# Sourced (as root) by bootstrap.sh, update.sh and `auth env check`. The rule
+# is that the service user owns only what it must write, and root owns
+# everything root executes or sources:
 #
-#   $APP_DIR                       root:root 0755   source sync, scripts, docs
+#   $APP_DIR                       root:root 0755   nothing but what is below
 #   $APP_DIR/bin/*                 root:root 0755   auth-server, auth-admin
+#   $APP_DIR/release.json          root:root 0644   the signed manifest of the
+#                                                    release bin/ came from
 #   $APP_DIR/.env.local            root:auth 0640   secrets; read by the service
 #   $DATA_DIR (default $APP_DIR/data)  auth:auth 0700   SQLite + backups
-#   $BUILD_CACHE (/var/cache/auth-build) auth:auth 0700   Go caches for the
-#                                                    unprivileged build
+#   $CLI_BIN (/usr/local/bin/auth) root:root 0755   operator command
+#   $LIB_DIR (/usr/local/lib/auth) root:root go-w   operator scripts, lib/,
+#                                                    cosign.lock, deploy/
 #   client bundle checkout         root:root, go-w  pulled by root, read by auth
 #
-# Builds run as the service user in a staging copy and root installs the
-# result, so a compromise of the service account cannot plant code that root
-# runs at the next `auth ...`, `auth update` or bundle pull.
+# There is no source tree and no build on the box: root installs verified
+# signed release binaries, and the operator files those binaries carry, so a
+# compromise of the service account cannot plant code that root runs at the
+# next `auth ...`, `auth update` or bundle pull.
 #
-# Expects APP_DIR and APP_USER to be set; DATA_DIR, ENV_FILE and BUILD_CACHE
-# default from them. Every function is idempotent and safe on an install
-# made under the previous (service-owned) layout.
+# Expects APP_DIR and APP_USER to be set; the rest defaults from them. Every
+# function is idempotent and safe on an install made under a previous layout
+# (service-owned, or with the source synced into $APP_DIR).
 
 : "${APP_DIR:?layout.sh needs APP_DIR}"
 : "${APP_USER:?layout.sh needs APP_USER}"
 DATA_DIR="${DATA_DIR:-$APP_DIR/data}"
 ENV_FILE="${ENV_FILE:-$APP_DIR/.env.local}"
+CLI_BIN="${CLI_BIN:-/usr/local/bin/auth}"
+# The wrapper finds its scripts next to itself: <prefix>/bin/auth and
+# <prefix>/lib/auth.
+LIB_DIR="$(dirname -- "$(dirname -- "$CLI_BIN")")/lib/auth"
+# Go caches of the on-box builds older versions did; layout_purge_legacy
+# removes them.
 BUILD_CACHE="${BUILD_CACHE:-/var/cache/auth-build}"
 
-# The rsync exclusions shared by every sync of the source tree: state,
-# secrets and binaries never travel with the source.
-LAYOUT_SYNC_EXCLUDES=(--exclude='/.git' --exclude='/data' --exclude='/.env.local' --exclude='/bin')
 # Upper bound for one staged binary (a Go build here is well under 100 MB).
 LAYOUT_MAX_BINARY_BYTES="${LAYOUT_MAX_BINARY_BYTES:-268435456}"
 
@@ -70,9 +77,9 @@ layout_require_trusted_path() {
 }
 
 # layout_require_trusted DIR is layout_require_trusted_path plus a scan of
-# everything inside: nothing under a directory root syncs source from,
-# sources scripts in, or runs git in may be owned by the service user or
-# writable by group or others (that covers .git/hooks and the scripts).
+# everything inside: nothing under a directory root sources scripts from or
+# runs git in may be owned by the service user or writable by group or others
+# (that covers .git/hooks and the scripts).
 layout_require_trusted() {
   local dir="$1" stray
   layout_require_trusted_path "$dir" || return 1
@@ -80,16 +87,16 @@ layout_require_trusted() {
   # the file root would actually source or the git metadata it would use.
   stray="$(find "$(readlink -f -- "$dir")" \( ! -user root -o -perm -g+w -o -perm -o+w -o -type l \) -print -quit 2>/dev/null)"
   if [[ -n "$stray" ]]; then
-    layout_die "$stray is not root's, is writable by group/others, or is a symlink; the source checkout must be root's alone with no symlinks (chown -R root:root, chmod -R go-w, remove links)" || return 1
+    layout_die "$stray is not root's, is writable by group/others, or is a symlink; $dir must be root's alone with no symlinks (chown -R root:root, chmod -R go-w, remove links)" || return 1
   fi
   return 0
 }
 
 # layout_require_data_dir refuses a data directory the layout cannot protect:
-# inside APP_DIR it must be exactly APP_DIR/data (the sync excludes that name
-# and the ownership pass prunes it; any other nested path would be deleted
-# by the sync or locked by the pass). A directory outside APP_DIR is fine
-# for the layout, but the unit's ReadWritePaths must name it.
+# inside APP_DIR it must be exactly APP_DIR/data (the ownership pass prunes
+# that path; any other nested one would be locked by the pass). A directory
+# outside APP_DIR is fine for the layout, but the unit's ReadWritePaths must
+# name it.
 # An external path comes from .env.local, which the service user could
 # write under the previous layout, so it is never created or claimed here:
 # it must already exist as a real directory the service user owns, below
@@ -159,124 +166,198 @@ env_unquote() {
 }
 
 
-# layout_build_cache makes the service user's build cache directory (its
-# parent must be root's; /var/cache is).
-layout_build_cache() {
-  layout_require_real "$BUILD_CACHE" || return 1
-  install -d -m 0700 -o "$APP_USER" -g "$APP_USER" "$BUILD_CACHE" || return 1
-}
-
-# layout_build SRC STAGING copies the source into STAGING and builds both
-# binaries there as the service user, with a clean environment and the Go
-# caches under BUILD_CACHE. The staged copy is the service user's and is
-# used for nothing but producing bin/: root installs source from SRC, never
-# from here. -mod=readonly: a go.mod that would need changes fails the build
-# instead of being rewritten (CI keeps it tidy). LAYOUT_BUILD_GOFLAGS adds
-# flags for constrained hosts (the test harness passes -p=1).
-layout_build() {
-  local src="$1" staging="$2"
-  layout_require_trusted "$src" || return 1
-  rsync -a --delete "${LAYOUT_SYNC_EXCLUDES[@]}" "$src/" "$staging/" || return 1
-  chown -R "$APP_USER:$APP_USER" "$staging" || return 1
-  layout_build_cache || return 1
-  runuser -u "$APP_USER" -- env -i \
-    PATH="$PATH" HOME="$BUILD_CACHE" \
-    GOCACHE="$BUILD_CACHE/go-build" GOMODCACHE="$BUILD_CACHE/mod" GOPATH="$BUILD_CACHE/gopath" \
-    GOTOOLCHAIN=auto GOFLAGS="-mod=readonly -buildvcs=false ${LAYOUT_BUILD_GOFLAGS:-}" \
-    bash -c "set -euo pipefail
-      cd '$staging'
-      mkdir -p bin
-      go build -o bin/auth-server ./cmd/auth-server
-      go build -o bin/auth-admin  ./cmd/auth-admin" || return 1
-  # From here on root owns the staging copy again: the service user can no
-  # longer swap a built binary for a symlink (or anything else) between the
-  # build and the install that follows, but can still execute the staged
-  # binary for the pre-flight (root-owned, world-traversable, unwritable).
-  chown -R -h root:root "$staging" || return 1
-  chmod 0755 "$staging" || return 1
-  chmod -R go-w "$staging" || return 1
-}
-
-# layout_stage_release SRC STAGING TAG [COMMIT] downloads and verifies TAG's
-# signed release binaries (auth-server and auth-admin) into STAGING/bin/ using
-# scripts/lib/release.sh, then tightens STAGING to root:root 0755 (go-w) so the
-# service user can execute STAGING/bin/auth-server for the pre-flight check and
-# layout_install_tree can install both binaries. Does not need Go on the host.
-layout_stage_release() {
-  local src="$1" staging="$2" tag="$3" commit="${4:-}" cache="${AUTH_RELEASE_CACHE_DIR:-/var/cache/auth-release}"
-  layout_require_trusted "$src" || return 1
-  layout_require_real "$staging" || return 1
-  if ! declare -F auth_release_fetch >/dev/null 2>&1; then
-    # shellcheck disable=SC1091
-    . "$src/scripts/lib/release.sh" || return 1
+# layout_install_file SRC DEST [MODE] copies SRC onto DEST as a root-owned
+# regular file, by rename. A symlink destination is replaced; a symlink source
+# is refused. GNU install would follow either.
+layout_install_file() {
+  local src="$1" dest="$2" mode="${3:-0755}" dir tmp
+  if [[ -L "$src" || ! -f "$src" ]]; then
+    layout_die "refusing to install $dest: $src is missing or a symlink" || return 1
   fi
-  chown root:root "$staging" || return 1
-  chmod 0700 "$staging" || return 1
-  auth_release_fetch "$src" "$tag" "$staging" "$cache" "$commit" >/dev/null || return 1
-  chown -R -h root:root "$staging" || return 1
-  chmod 0755 "$staging" "$staging/bin" || return 1
-  chmod -R go-w "$staging" || return 1
+  dir="$(dirname -- "$dest")"
+  if [[ -L "$dir" ]]; then
+    layout_die "refusing to install under symlink $dir" || return 1
+  fi
+  if [[ ! -d "$dir" ]]; then
+    mkdir -p -- "$dir" || return 1
+    if [[ $EUID -eq 0 ]]; then
+      chown root:root -- "$dir" && chmod 0755 -- "$dir" || return 1
+    fi
+  fi
+  tmp="$(mktemp "$dir/.install.XXXXXX")" || return 1
+  if ! cp -f -- "$src" "$tmp" || { [[ $EUID -eq 0 ]] && ! chown root:root -- "$tmp"; } \
+    || ! chmod "$mode" -- "$tmp" || ! mv -Tf -- "$tmp" "$dest"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
 }
 
-# layout_install_tree SRC STAGING syncs the source tree from root's trusted
-# checkout SRC into APP_DIR (root-owned, unwritable by others) and installs
-# the two binaries built in STAGING as root:root 0755. Only the binaries come
-# from the service-writable staging copy: they are executed as the service
-# user (the pre-flight and the unit both run them as it), never as root.
-layout_install_tree() {
-  local src="$1" staging="$2"
-  layout_require_trusted "$src" || return 1
-  layout_require_real "$APP_DIR" || return 1
-  install -d -m 0755 -o root -g root "$APP_DIR" || return 1
-  rsync -a --delete --no-owner --no-group --chmod=go-w "${LAYOUT_SYNC_EXCLUDES[@]}" "$src/" "$APP_DIR/" || return 1
-  install -d -m 0755 -o root -g root "$APP_DIR/bin" || return 1
-  # The staged outputs are read AS THE SERVICE USER into a root-private
-  # directory and installed from there. Whatever that read follows (a
-  # symlink or a swapped file planted in the staging copy by a compromised
-  # service account) can only be something the service user could already
-  # read, so no root-only file can be laundered into a world-readable copy
-  # under bin/, however the staging copy is raced. Root touches only the
-  # private copy afterwards.
-  local bin p private
-  private="$(mktemp -d)" || return 1
-  chmod 0700 "$private" || { rm -rf "$private"; return 1; }
+# layout_stage_release STAGING TAG downloads and verifies TAG's signed release
+# into STAGING (lib/release.sh must be sourced), then has the verified
+# auth-admin write the operator files it carries into STAGING/operator.
+# STAGING ends up root-owned and unwritable by others, but traversable, so the
+# service user can run STAGING/bin/auth-server for the pre-flight check.
+# Returns 3, with the binaries staged, for a release from before the binaries
+# carried operator files. Nothing is run before its signature is verified.
+layout_stage_release() {
+  local staging="$1" tag="$2" cache="${AUTH_RELEASE_CACHE_DIR:-/var/cache/auth-release}" out rc=0 f
+  layout_require_real "$staging" || return 1
+  chown root:root "$staging" && chmod 0700 "$staging" || return 1
+  auth_release_fetch "$tag" "$staging" "$cache" || return 1
+  # As root, unlike everything else auth-admin does: files the service user
+  # wrote could be changed by it before root installs and runs them.
+  out="$(env -i PATH="$PATH" "$staging/bin/auth-admin" extract-deploy "$staging/operator" 2>&1)" || rc=$?
+  chown -R -h root:root "$staging" || return 1
+  chmod 0755 "$staging" "$staging/bin" && chmod -R go-w "$staging" || return 1
+  if [[ "$rc" -ne 0 ]]; then
+    if [[ "$rc" -eq 2 && "$out" == "unknown command: extract-deploy"* ]]; then return 3; fi
+    layout_die "auth-admin of $tag could not write its operator files: ${out:0:300}" || return 1
+  fi
+  for f in update.sh doctor.sh bootstrap.sh cosign.lock lib/release.sh lib/layout.sh lib/envfile.sh \
+    deploy/auth-cli deploy/auth-server.service deploy/auth.target deploy/Caddyfile deploy/motd; do
+    [[ -f "$staging/operator/$f" && ! -L "$staging/operator/$f" && -s "$staging/operator/$f" ]] \
+      || { layout_die "auth-admin of $tag carries no $f; refusing the release"; return 1; }
+  done
+}
+
+# layout_install_binaries STAGING installs the two verified binaries of
+# STAGING as root:root 0755 and the signed release.json that names them. The
+# staging copy must still be root's alone.
+layout_install_binaries() {
+  local staging="$1" bin p size
+  layout_require_real "$APP_DIR" "$APP_DIR/bin" "$staging" "$staging/bin" || return 1
+  install -d -m 0755 -o root -g root "$APP_DIR" "$APP_DIR/bin" || return 1
+  if [[ -n "$(find "$staging" \( ! -user root -o \( ! -type l -perm /022 \) \) -print -quit)" ]]; then
+    layout_die "$staging is not root's alone; refusing to install from it" || return 1
+  fi
+  # Both are checked before either is installed.
   for bin in auth-server auth-admin; do
     p="$staging/bin/$bin"
     if [[ -L "$p" || ! -f "$p" ]]; then
-      rm -rf "$private"
       layout_die "$p is not a regular file; refusing to install it" || return 1
     fi
-    # Bounded in bytes and time: a staged path swapped for a FIFO or a
-    # device must not hang the updater or fill the disk. A Go binary here
-    # is a few tens of MB; the cap is generous.
-    if ! timeout 120 runuser -u "$APP_USER" -- head -c "$LAYOUT_MAX_BINARY_BYTES" -- "$p" > "$private/$bin"; then
-      rm -rf "$private"
-      layout_die "could not read $p as $APP_USER; refusing to install it" || return 1
-    fi
-    local size
-    size="$(stat -c %s "$private/$bin")"
+    size="$(stat -c %s "$p")" || return 1
     if [[ "$size" -eq 0 || "$size" -ge "$LAYOUT_MAX_BINARY_BYTES" ]]; then
-      rm -rf "$private"
-      layout_die "$p read back $size bytes (empty or over the ${LAYOUT_MAX_BINARY_BYTES}-byte cap); refusing to install it" || return 1
+      layout_die "$p is $size bytes (empty or over the ${LAYOUT_MAX_BINARY_BYTES}-byte cap); refusing to install it" || return 1
     fi
-    if ! head -c 4 -- "$private/$bin" | cmp -s - <(printf '\x7fELF'); then
-      rm -rf "$private"
+    if ! head -c 4 -- "$p" | cmp -s - <(printf '\x7fELF'); then
       layout_die "$p is not an ELF executable; refusing to install it" || return 1
     fi
-    install -o root -g root -m 0755 "$private/$bin" "$APP_DIR/bin/$bin" || { rm -rf "$private"; return 1; }
   done
-  rm -rf "$private"
+  for bin in auth-server auth-admin; do
+    install -o root -g root -m 0755 "$staging/bin/$bin" "$APP_DIR/bin/$bin" || return 1
+  done
+  layout_install_file "$staging/release.json" "$APP_DIR/release.json" 0644 || return 1
+}
+
+# layout_install_operator FROM makes LIB_DIR a root-owned copy of FROM (what
+# `auth-admin extract-deploy` wrote, or a backup of LIB_DIR) and installs its
+# wrapper as CLI_BIN. LIB_DIR is replaced as a whole, by rename, so no file of
+# another release stays behind and a script running from it keeps the file it
+# has open.
+layout_install_operator() {
+  local from="$1" parent new old
+  layout_require_real "$from" "$LIB_DIR" "$(dirname -- "$LIB_DIR")" || return 1
+  if [[ -n "$(find "$from" \( ! -type f ! -type d \) -print -quit)" ]]; then
+    layout_die "$from holds something that is not a file or directory; refusing to install it" || return 1
+  fi
+  parent="$(dirname -- "$LIB_DIR")"
+  [[ -d "$parent" ]] || install -d -m 0755 -o root -g root "$parent" || return 1
+  new="$(mktemp -d "$parent/.auth.new.XXXXXX")" || return 1
+  # -R without --preserve=context: the copies take the SELinux label of where
+  # they land.
+  if ! cp -R -- "$from/." "$new/" || ! chown -R root:root "$new" \
+    || ! find "$new" -type d -exec chmod 0755 {} + || ! find "$new" -type f -exec chmod 0644 {} + \
+    || ! find "$new" \( -path "$new/*.sh" ! -path "$new/lib/*" -o -path "$new/deploy/auth-cli" \) -exec chmod 0755 {} +; then
+    rm -rf "$new"
+    return 1
+  fi
+  old=""
+  if [[ -e "$LIB_DIR" ]]; then
+    if ! old="$(mktemp -d "$parent/.auth.old.XXXXXX")" || ! mv -T -- "$LIB_DIR" "$old/auth"; then
+      rm -rf "$new" "$old"
+      return 1
+    fi
+  fi
+  if ! mv -T -- "$new" "$LIB_DIR"; then
+    [[ -z "$old" ]] || mv -T -- "$old/auth" "$LIB_DIR" || true
+    rm -rf "$new" "$old"
+    return 1
+  fi
+  [[ -z "$old" ]] || rm -rf "$old"
+  # The wrapper last: it is what needs the rest.
+  if [[ -f "$from/deploy/auth-cli" ]]; then
+    layout_install_file "$from/deploy/auth-cli" "$CLI_BIN" || return 1
+  fi
+}
+
+# layout_operator_current FROM: LIB_DIR and the wrapper are already FROM's.
+layout_operator_current() {
+  diff -rq "$1" "$LIB_DIR" >/dev/null 2>&1 && cmp -s "$1/deploy/auth-cli" "$CLI_BIN" \
+    && [[ -x "$CLI_BIN" && ! -L "$CLI_BIN" && ! -L "$LIB_DIR" ]] \
+    && [[ -z "$(find "$LIB_DIR" "$CLI_BIN" \( ! -user root -o -perm /022 -o -type l \) -print -quit)" ]]
+}
+
+# layout_deployed_tag prints the release tag the installed binaries came from,
+# or nothing when it cannot tell. release.json says so; an install from before
+# that file is recognised by its auth-server, among the verified releases the
+# box keeps.
+layout_deployed_tag() {
+  local cache="${AUTH_RELEASE_CACHE_DIR:-/var/cache/auth-release}" tag="" arch sha d
+  if [[ -f "$APP_DIR/release.json" && ! -L "$APP_DIR/release.json" ]]; then
+    tag="$(auth_release_json_field "$APP_DIR/release.json" tag)"
+  elif [[ -f "$APP_DIR/bin/auth-server" ]] && arch="$(auth_release_arch 2>/dev/null)"; then
+    sha="$(sha256sum "$APP_DIR/bin/auth-server" | awk '{print $1}')"
+    for d in "$cache/releases"/v*; do
+      [[ -f "$d/SHA256SUMS" ]] || continue
+      if [[ "$(auth_release_sum "$d/SHA256SUMS" "auth-server-linux-$arch")" == "$sha" ]] \
+        && { [[ -z "$tag" ]] || auth_release_older "$tag" "${d##*/}"; }; then
+        tag="${d##*/}"
+      fi
+    done
+  fi
+  if auth_release_is_tag "$tag"; then printf '%s' "$tag"; fi
+}
+
+# layout_binaries_intact: both installed binaries are the ones the installed
+# release.json names.
+layout_binaries_intact() {
+  local arch bin want
+  arch="$(auth_release_arch)" || return 1
+  for bin in auth-server auth-admin; do
+    want="$(auth_release_json_sha "$APP_DIR/release.json" "$bin-linux-$arch")"
+    [[ -n "$want" && "$(sha256sum "$APP_DIR/bin/$bin" 2>/dev/null | awk '{print $1}')" == "$want" ]] || return 1
+  done
+}
+
+# layout_purge_legacy removes what older versions kept on the box and nothing
+# reads any more: the source tree synced into APP_DIR, by name, and the Go
+# caches. Anything else under APP_DIR is left alone. Run it only once the new
+# release is healthy: a rolled-back older wrapper needs $APP_DIR/scripts.
+layout_purge_legacy() {
+  local name removed=()
+  layout_require_real "$APP_DIR" || return 1
+  for name in cmd internal docs deploy scripts .github .claude .cache go \
+    go.mod go.sum Makefile install.sh stack.conf flag.lock boxfiles.go boxfiles_test.go AGENTS.md CLAUDE.md README.md CONTRIBUTING.md \
+    SECURITY.md LICENSE NOTICE .gitignore .gitleaksignore .env.local.example; do
+    [[ -e "$APP_DIR/$name" || -L "$APP_DIR/$name" ]] || continue
+    rm -rf -- "${APP_DIR:?}/$name" || return 1
+    removed+=("$name")
+  done
+  if [[ -e "$BUILD_CACHE" ]]; then rm -rf -- "$BUILD_CACHE" || return 1; fi
+  if [[ ${#removed[@]} -gt 0 ]]; then
+    printf 'layout: removed the old source copy from %s (%s)\n' "$APP_DIR" "${removed[*]}" >&2
+  fi
 }
 
 # layout_apply enforces the ownership model on whatever is at APP_DIR now,
 # including a tree installed under the previous layout: one pass makes
 # everything root-owned and unwritable by others, pruning the data
 # directory (never touched, not even briefly) and the env file, which get
-# their own owners. Leftover Go caches from the old in-place build go too.
+# their own owners.
 layout_apply() {
   layout_require_real "$APP_DIR" "$DATA_DIR" "$ENV_FILE" || return 1
   install -d -m 0755 -o root -g root "$APP_DIR" || return 1
-  rm -rf "$APP_DIR/.cache" "$APP_DIR/go" 2>/dev/null || true
   find "$APP_DIR" \( -path "$DATA_DIR" -o -path "$ENV_FILE" \) -prune -o -print0 \
     | xargs -0 -r chown -h root:root || return 1
   find "$APP_DIR" \( -path "$DATA_DIR" -o -path "$ENV_FILE" \) -prune -o ! -type l -print0 \
@@ -293,7 +374,6 @@ layout_apply() {
   # linked in from elsewhere, and its ownership is not this directory's.
   find "$DATA_DIR" -xdev \( -type d -o \( -type f -links 1 \) \) ! -user "$APP_USER" -exec chown -h "$APP_USER:$APP_USER" {} + || return 1
   chmod 0700 "$DATA_DIR" || return 1
-  layout_build_cache || return 1
 }
 
 # layout_bundle_git DIR ARGS runs git in a bundle checkout with hooks off and
@@ -455,6 +535,12 @@ layout_check() {
     got="$(stat -c '%U:%G %a' "$APP_DIR/bin/$bin" 2>/dev/null || echo missing)"
     [[ "$got" == "root:root 755" ]] || { echo "$APP_DIR/bin/$bin is $got, want root:root 755"; bad=1; }
   done
+  got="$(find "$LIB_DIR" "$CLI_BIN" \( ! -user root -o -perm /022 -o -type l \) -print -quit 2>/dev/null || true)"
+  if [[ ! -d "$LIB_DIR" || ! -f "$CLI_BIN" ]]; then
+    echo "$LIB_DIR or $CLI_BIN is missing"; bad=1
+  elif [[ -n "$got" ]]; then
+    echo "$got is not root's, is writable by group or others, or is a symlink"; bad=1
+  fi
   if [[ -e "$ENV_FILE" ]]; then
     got="$(stat -c '%U:%G %a' "$ENV_FILE")"
     [[ "$got" == "root:$APP_USER 640" && ! -L "$ENV_FILE" ]] || { echo "$ENV_FILE is $got, want a regular file root:$APP_USER 640"; bad=1; }

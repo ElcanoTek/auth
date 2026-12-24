@@ -768,6 +768,46 @@ func TestCLIInviteAndResetPasswordQueueEmailedLinks(t *testing.T) {
 	}
 }
 
+// The operator files leave the binary without a database or any setting:
+// install.sh runs this on a box that has neither.
+func TestCLIExtractDeploy(t *testing.T) {
+	run := func(args ...string) (string, int) {
+		cmd := exec.Command(cliBin, args...)
+		cmd.Env = []string{}
+		out, err := cmd.CombinedOutput()
+		if err != nil && cmd.ProcessState == nil {
+			t.Fatal(err)
+		}
+		return string(out), cmd.ProcessState.ExitCode()
+	}
+	dir := filepath.Join(t.TempDir(), "operator")
+	if out, code := run("extract-deploy", dir); code != 0 {
+		t.Fatalf("extract-deploy: exit %d: %s", code, out)
+	}
+	for name, repo := range map[string]string{
+		"update.sh": "scripts/update.sh", "lib/release.sh": "scripts/lib/release.sh",
+		"cosign.lock": "scripts/cosign.lock", "deploy/auth-cli": "deploy/auth-cli",
+	} {
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := os.ReadFile(filepath.Join("..", "..", repo))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s is not %s", name, repo)
+		}
+	}
+	if out, code := run("extract-deploy", dir); code != 1 {
+		t.Errorf("a directory with files in it: exit %d, want 1: %s", code, out)
+	}
+	if out, code := run("extract-deploy"); code != 2 {
+		t.Errorf("no directory: exit %d, want 2: %s", code, out)
+	}
+}
+
 func mustAccount(t *testing.T, st *store.Store, email string) store.Account {
 	t.Helper()
 	a, err := st.PasswordAccountByEmail(context.Background(), email)

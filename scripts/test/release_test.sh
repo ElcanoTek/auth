@@ -167,6 +167,7 @@ admin_sha="$(sha256sum "$DL/auth-admin-linux-$arch" | awk '{print $1}')"
 
 cat > "$DL/release.json" <<EOF
 {
+  "schema": 1,
   "tag": "$TAG",
   "version": "2026.4.19-2",
   "commit": "$c2",
@@ -195,55 +196,168 @@ chmod 0755 "$COSIGN_CACHE/cosign-v3.1.4-linux-$arch"
 
 [[ "$(auth_release_latest_tag)" == "$TAG" ]]
 
-auth_release_verify_manifest "$REPO" "$TAG" "$c2" "$COSIGN_CACHE"
+[[ "$(auth_release_json_field "$DL/release.json" tag)" == "$TAG" ]]
+[[ "$(auth_release_json_field "$DL/release.json" commit)" == "$c2" ]]
+[[ "$(auth_release_json_sha "$DL/release.json" "auth-server-linux-$arch")" == "$server_sha" ]]
+[[ -z "$(auth_release_json_sha "$DL/release.json" auth-server-linux-none)" ]]
 
-# Wrong commit must fail:
-if auth_release_verify_manifest "$REPO" "$TAG" "$c1" "$COSIGN_CACHE" 2>/dev/null; then
-  echo "expected wrong commit to be rejected" >&2
-  exit 1
-fi
+# stage NAME prints a fresh 0700 staging directory.
+stage() { mkdir -p "$T/$1" && chmod 0700 "$T/$1" && printf '%s' "$T/$1"; }
+# refused NAME MESSAGE: fetching $TAG must fail with MESSAGE and leave no
+# binary behind. A cache of its own, or the verified copy would stand in.
+refused() {
+  local dir out cache="$T/cache-$1"
+  dir="$(stage "stage-$1")"
+  mkdir -p "$cache" && chmod 0700 "$cache"
+  cp -p "$FAKE_COSIGN_SRC" "$cache/cosign-v3.1.4-linux-$arch"
+  if out="$(auth_release_fetch "$TAG" "$dir" "$cache" 2>&1)"; then
+    echo "expected $1 to be refused" >&2
+    exit 1
+  fi
+  [[ "$out" == *"$2"* ]] || { printf '%s refused for another reason: %s\n' "$1" "$out" >&2; exit 1; }
+  [[ ! -e "$dir/bin/auth-server" && ! -e "$dir/bin/auth-admin" && ! -e "$dir/release.json" ]]
+  [[ ! -e "$cache/releases/$TAG" && -z "$(find "$cache" -name '.fetch.*' -print -quit)" ]]
+}
+sign() { printf 'sig:%s\n' "$(sha256sum "$1" | awk '{print $1}')" > "$1.sigstore.json"; }
+# resum rewrites and signs SHA256SUMS, as a compromised upload with a valid
+# signature over the sums would.
+resum() {
+  (cd "$DL" && sha256sum "auth-server-linux-$arch" "auth-admin-linux-$arch" release.json > SHA256SUMS)
+  sign "$DL/SHA256SUMS"
+}
 
-# Fetch both binaries into a 0700 staging directory:
-FETCH_STAGE="$T/fstage"
-mkdir -p "$FETCH_STAGE" && chmod 0700 "$FETCH_STAGE"
-auth_release_fetch "$REPO" "$TAG" "$FETCH_STAGE" "$COSIGN_CACHE" "$c2" >/dev/null
+# Fetch both binaries and the manifest into a 0700 staging directory:
+FETCH_STAGE="$(stage fstage)"
+auth_release_fetch "$TAG" "$FETCH_STAGE" "$COSIGN_CACHE" >/dev/null
 cmp -s "$FETCH_STAGE/bin/auth-server" "$DL/auth-server-linux-$arch"
 cmp -s "$FETCH_STAGE/bin/auth-admin" "$DL/auth-admin-linux-$arch"
+cmp -s "$FETCH_STAGE/release.json" "$DL/release.json"
+[[ -x "$FETCH_STAGE/bin/auth-server" && -z "$(find "$COSIGN_CACHE" -name '.fetch.*' -print -quit)" ]]
+
+if auth_release_fetch main "$FETCH_STAGE" "$COSIGN_CACHE" 2>/dev/null; then
+  echo "expected a name that is not a release tag to be refused" >&2
+  exit 1
+fi
 
 # Non-0700 parent directory must be refused:
 BAD_PARENT="$T/badparent"
 BAD_STAGE="$BAD_PARENT/stage"
 mkdir -p "$BAD_STAGE" && chmod 0777 "$BAD_PARENT"
-if auth_release_fetch "$REPO" "$TAG" "$BAD_STAGE" "$COSIGN_CACHE" "$c2" 2>/dev/null; then
+if auth_release_fetch "$TAG" "$BAD_STAGE" "$COSIGN_CACHE" 2>/dev/null; then
   echo "expected staging directory under 0777 parent to be refused" >&2
   exit 1
 fi
 
-# Tampered binary must be refused even if signature bundle is untouched:
-cp "$DL/auth-server-linux-$arch" "$T/orig-server"
+cp -a "$DL" "$T/good-dl"
+restore_dl() { rm -rf "$DL"; cp -a "$T/good-dl" "$DL"; }
+
 echo tampered >> "$DL/auth-server-linux-$arch"
-TAMPER_STAGE="$T/tstage"
-mkdir -p "$TAMPER_STAGE" && chmod 0700 "$TAMPER_STAGE"
-if auth_release_fetch "$REPO" "$TAG" "$TAMPER_STAGE" "$COSIGN_CACHE" "$c2" 2>/dev/null; then
-  echo "expected tampered binary to be refused" >&2
+refused tampered-binary "does not match the signed SHA256SUMS"
+restore_dl
+
+sed -i "s/$c2/$c1/" "$DL/release.json"
+refused tampered-manifest "release.json does not match the signed SHA256SUMS"
+restore_dl
+
+echo '# edited' >> "$DL/SHA256SUMS"
+refused unsigned-sums "SHA256SUMS"
+restore_dl
+
+# A valid release served under another tag (a replayed older one):
+sed -i "s/$TAG/v2026.04.19.1/" "$DL/release.json"; resum
+refused replayed-release "does not name $TAG"
+restore_dl
+
+# Signed sums and manifest that disagree about a binary:
+echo other >> "$DL/auth-admin-linux-$arch"; sign "$DL/auth-admin-linux-$arch"; resum
+refused disagreeing-metadata "do not agree on auth-admin-linux-$arch"
+restore_dl
+
+# Either binary's own signature missing or wrong:
+for b in auth-server auth-admin; do
+  echo 'sig:0' > "$DL/$b-linux-$arch.sigstore.json"
+  refused "bad-signature-$b" "$b-linux-$arch"
+  rm "$DL/$b-linux-$arch.sigstore.json"
+  refused "no-signature-$b" "could not download $b-linux-$arch"
+  restore_dl
+done
+
+# A cosign that is not the pinned build is never run:
+mkdir -p "$T/cosign-dl" && printf '#!/bin/sh\nexit 0\n' > "$T/cosign-dl/cosign-linux-$arch"
+mkdir -p "$T/cache-nocosign" && chmod 0700 "$T/cache-nocosign"
+if out="$(AUTH_COSIGN_URL="file://$T/cosign-dl" auth_release_fetch "$TAG" "$(stage nocosign)" "$T/cache-nocosign" 2>&1)"; then
+  echo "expected an unpinned cosign to be refused" >&2
   exit 1
 fi
-[[ ! -e "$TAMPER_STAGE/bin/auth-server" ]]
-mv "$T/orig-server" "$DL/auth-server-linux-$arch"
 
 # If GitHub prunes an older release object, a previously installed release in
-# $COSIGN_CACHE/releases/$TAG remains verifiable for `auth rebuild` and rollback:
+# $COSIGN_CACHE/releases/$TAG remains installable for a rollback, and is
+# verified again:
 mv "$DL" "$T/pruned-dl"
-CACHED_STAGE="$T/cstage"
-mkdir -p "$CACHED_STAGE" && chmod 0700 "$CACHED_STAGE"
-auth_release_verify_manifest "$REPO" "$TAG" "$c2" "$COSIGN_CACHE"
-auth_release_fetch "$REPO" "$TAG" "$CACHED_STAGE" "$COSIGN_CACHE" "$c2" >/dev/null
+CACHED_STAGE="$(stage cstage)"
+auth_release_fetch "$TAG" "$CACHED_STAGE" "$COSIGN_CACHE" >/dev/null 2>&1
 cmp -s "$CACHED_STAGE/bin/auth-server" "$T/pruned-dl/auth-server-linux-$arch"
+cp -p "$COSIGN_CACHE/releases/$TAG/auth-admin-linux-$arch" "$T/cached-admin"
+echo tampered >> "$COSIGN_CACHE/releases/$TAG/auth-admin-linux-$arch"
+if auth_release_fetch "$TAG" "$(stage tcstage)" "$COSIGN_CACHE" 2>/dev/null; then
+  echo "expected a tampered cached release to be refused" >&2
+  exit 1
+fi
+cp -p "$T/cached-admin" "$COSIGN_CACHE/releases/$TAG/auth-admin-linux-$arch"
 mv "$T/pruned-dl" "$DL"
 
-# ── 6. bootstrap.sh rejects contradictory --from-source + --tag ────────
-if AUTH_BOOTSTRAP_NON_INTERACTIVE=1 bash "$REPO/scripts/bootstrap.sh" --from-source --tag v2026.04.19.1 2>/dev/null; then
-  echo "expected bootstrap.sh --from-source --tag to fail" >&2
+# The newest five releases are kept, the one just fetched always:
+for n in 3 4 5 6 7 10; do mkdir -p "$COSIGN_CACHE/releases/v2026.04.19.$n"; done
+auth_release_fetch "$TAG" "$(stage rstage)" "$COSIGN_CACHE" >/dev/null
+kept="$(cd "$COSIGN_CACHE/releases" && printf '%s ' v*)"
+[[ "$kept" == "v2026.04.19.10 v2026.04.19.2 v2026.04.19.4 v2026.04.19.5 v2026.04.19.6 v2026.04.19.7 " ]] \
+  || { echo "unexpected releases kept: $kept" >&2; exit 1; }
+
+# ── 6. GitHub token ────────────────────────────────────────────────────
+# Only api.github.com gets it, on stdin; the curl stub records what it saw.
+mkdir -p "$T/curlbin"
+cat > "$T/curlbin/curl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CURL_LOG.args"
+[[ "$*" != *'-H @-'* ]] || cat >> "$CURL_LOG.stdin"
+case "${*: -1}" in
+  https://api.github.com/*) printf '{"tag_name":"v2026.04.19.2","name":"x"}' ;;
+  *) exit 22 ;;
+esac
+STUB
+chmod 0755 "$T/curlbin/curl"
+export CURL_LOG="$T/curl"
+(
+  unset AUTH_RELEASE_LATEST_URL AUTH_RELEASE_BASE_URL
+  export PATH="$T/curlbin:$PATH"
+  [[ "$(auth_release_latest_tag)" == "$TAG" ]]
+  [[ ! -e "$CURL_LOG.stdin" ]]
+  export GITHUB_TOKEN=tok_test_value
+  [[ "$(auth_release_latest_tag)" == "$TAG" ]]
+  [[ "$(cat "$CURL_LOG.stdin")" == "Authorization: Bearer tok_test_value" ]]
+  rm "$CURL_LOG.stdin"
+  # The assets are public and redirect to storage hosts: no token at all.
+  if auth_release_get "$(auth_release_base_url)/$TAG/release.json" "$T/none" 1000; then exit 1; fi
+  AUTH_RELEASE_LATEST_URL=https://api.github.com.example.com/x auth_release_latest_tag >/dev/null 2>&1 || true
+  [[ ! -e "$CURL_LOG.stdin" ]]
+  if GITHUB_TOKEN=$'bad\nHeader: x' auth_release_latest_tag 2>/dev/null; then exit 1; fi
+) || { echo "GitHub token handling failed" >&2; exit 1; }
+if grep -q 'tok_test_value\|Bearer' "$CURL_LOG.args"; then
+  echo "a token reached curl's arguments" >&2
+  exit 1
+fi
+grep -q 'https://github.com/ElcanoTek/auth/releases/download/' "$CURL_LOG.args"
+if grep -v -- '--proto =https --proto-redir =https' "$CURL_LOG.args"; then
+  echo "an https download could leave https" >&2
+  exit 1
+fi
+
+# ── 7. no git and no source checkout on the box ────────────────────────
+# git is allowed for the client bundle alone (bundle_git / layout_bundle_git,
+# and bootstrap's clone of a bundle URL).
+if grep -vE '^[[:space:]]*#' "$REPO/install.sh" "$REPO/scripts/update.sh" "$REPO/scripts/doctor.sh" "$REPO/scripts/lib/release.sh" \
+  | grep -E '\b(git|go|npm|node) (-C|-c|clone|fetch|pull|checkout|build|install|rev-parse|ls-remote)\b'; then
+  echo "an operator script uses git or a compiler" >&2
   exit 1
 fi
 

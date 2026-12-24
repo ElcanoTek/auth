@@ -87,6 +87,28 @@ as root. Every job must be green. In Claude Code cloud sessions,
 `.claude/hooks/session-start.sh` pre-installs the Go toolchain and modules,
 golangci-lint at the pin, govulncheck and ShellCheck v0.11.0.
 
+## What a production box holds
+
+Signed release binaries and nothing to build: `/opt/auth/{bin,release.json,.env.local,data}`,
+`/usr/local/bin/auth` and `/usr/local/lib/auth/`, all root's except `data/`.
+No source checkout, no Go or Node; git only when the client bundle is a git
+checkout. Operator scripts must not assume any of them.
+
+- `auth-admin` embeds the operator files (`boxfiles.go`) and
+  `auth-admin extract-deploy <dir>` writes them as an exact image of
+  `/usr/local/lib/auth`. A new file under `scripts/lib/` or `deploy/` that a box
+  needs must match the `go:embed` list there. In that image `scripts/` is the
+  root, so scripts find their siblings from their own directory, never from a
+  repository path.
+- Nothing downloaded is run or installed before `scripts/lib/release.sh`
+  verified it. `install.sh` carries that file and the `cosign.lock` pins
+  verbatim (`install_test.sh` compares them): change both together.
+- `scripts/update.sh`, `scripts/lib/` and `scripts/cosign.lock` keep these paths
+  in the repository: the `update.sh` of a box that still has `/opt/auth-src`
+  hands over to them once.
+- After changing any of these, also run `sudo bash scripts/test/layout_test.sh`
+  (or as root in a disposable Fedora container); CI does not.
+
 ## Frontend (Tier A)
 
 `stack.conf` declares Tier A with a Go backend. The pages are Go

@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # scripts/lib/caddyfile.sh — render /etc/caddy/Caddyfile from deploy/Caddyfile.
 #
-# Sourced by bootstrap.sh before it moves the checkout to the release it
-# installs, so the function stays defined even when that release predates
-# this file. Prints the template with auth.example.com replaced by HOST and
+# Sourced by bootstrap.sh. Prints the template with auth.example.com replaced by HOST and
 # one global options block first: the template's own (the first line that is
 # exactly `{`), or, for an older template whose block is commented out, a new
 # one inserted above its first directive. That block serves HTTP/1.1 and

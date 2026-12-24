@@ -51,12 +51,14 @@ echo "== the shipped template is not given a second servers option"
 out="$(auth_caddyfile_render "$REPO/deploy/Caddyfile" auth.northwind.test "")"
 [[ "$(grep -c 'protocols' <<<"$out")" -eq 1 ]] || fail "protocols rendered more than once"
 
-echo "== bootstrap defines the renderer before it can check out an older release"
-# shellcheck disable=SC2016  # a literal $SRC_DIR in the pattern
-src_line="$(grep -n '^\. "\$SRC_DIR/scripts/lib/caddyfile.sh"$' "$REPO/scripts/bootstrap.sh" | cut -d: -f1)"
-checkout_line="$(grep -n 'checkout --quiet --detach "refs/tags/' "$REPO/scripts/bootstrap.sh" | head -n 1 | cut -d: -f1)"
-[[ -n "$src_line" && -n "$checkout_line" && "$src_line" -lt "$checkout_line" ]] ||
-  fail "scripts/lib/caddyfile.sh is not sourced before the release checkout (line ${src_line:-none} vs ${checkout_line:-none})"
+echo "== bootstrap loads every library before it replaces the installed ones"
+# shellcheck disable=SC2016  # a literal $SCRIPT_DIR in the pattern
+last_source="$(grep -n '^ *\. "\$[A-Z_]*/.*\.sh"$' "$REPO/scripts/bootstrap.sh" | tail -n 1 | cut -d: -f1)"
+replace_line="$(grep -n '^layout_install_operator ' "$REPO/scripts/bootstrap.sh" | head -n 1 | cut -d: -f1)"
+# shellcheck disable=SC2016
+grep -q '^\. "\$SCRIPT_DIR/lib/caddyfile.sh"$' "$REPO/scripts/bootstrap.sh" || fail "bootstrap does not load lib/caddyfile.sh"
+[[ -n "$last_source" && -n "$replace_line" && "$last_source" -lt "$replace_line" ]] ||
+  fail "a library is sourced after the operator files are replaced (line ${last_source:-none} vs ${replace_line:-none})"
 
 echo "== a template with no directives is refused"
 printf '# nothing here\n' > "$TMP/Caddyfile"

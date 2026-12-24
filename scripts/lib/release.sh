@@ -1,16 +1,22 @@
 # shellcheck shell=bash
 # scripts/lib/release.sh — signed release download and verification for auth.
-# Sourced by bootstrap.sh, update.sh and scripts/lib/layout.sh.
+# Sourced by bootstrap.sh, update.sh and doctor.sh. install.sh carries this
+# file verbatim between its markers, because it runs before a box has any
+# file; scripts/test/install_test.sh fails when the two differ.
 #
 # Checks, in order, before either binary is used (neither is chmod +x until
-# they pass): the cosign used is the pinned build (sha256 in scripts/cosign.lock),
+# they pass): the cosign used is the pinned build (sha256 in cosign.lock),
 # SHA256SUMS carries a keyless Sigstore OIDC signature by auth's release
-# workflow on main, auth-server-linux-<arch>, auth-admin-linux-<arch> and
-# release.json match the signed sums, release.json names the requested tag and
-# commit, and each binary itself carries a valid signature by the release
-# workflow identity. There is no unverified fallback.
+# workflow on main, release.json matches the signed sums and names the
+# requested tag, auth-server-linux-<arch> and auth-admin-linux-<arch> match
+# the sha256 in both signed files, and each binary itself carries a valid
+# signature by the release workflow identity. There is no unverified fallback.
 #
-# Needs: curl, sha256sum, awk, and git (tag resolution). Not Go.
+# The repository is public, so no credential is needed. GITHUB_TOKEN or
+# GH_TOKEN, when set, goes to api.github.com only (it raises the rate limit):
+# on curl's stdin, never in argv, and never to the hosts the assets come from.
+#
+# Needs: curl, sha256sum, awk. Not git, not Go, not jq.
 
 AUTH_RELEASE_REPO="ElcanoTek/auth"
 AUTH_RELEASE_IDENTITY="https://github.com/ElcanoTek/auth/.github/workflows/release.yml@refs/heads/main"
@@ -22,12 +28,21 @@ AUTH_RELEASE_ISSUER="https://token.actions.githubusercontent.com"
 AUTH_RELEASE_MAX_META=$((4 << 20))
 AUTH_RELEASE_MAX_BINARY=$((256 << 20))
 
+# auth_release_curl URL ARGS... — curl with this file's time bounds. An https
+# URL stays https across redirects.
+auth_release_curl() {
+  local url="$1" proto=()
+  shift
+  [[ "$url" != https://* ]] || proto=(--proto '=https' --proto-redir '=https')
+  curl -fsSL "${proto[@]}" --connect-timeout 15 --speed-limit 1024 --speed-time 30 --retry 3 "$@" "$url"
+}
+
 # auth_release_get URL OUT MAX — download URL to OUT (0600) under a size
 # ceiling and time bounds; a failed or oversized transfer leaves no partial file behind.
 auth_release_get() {
   local url="$1" out="$2" max="$3"
   rm -f "$out"
-  if ! curl -fsSL --connect-timeout 15 --max-time 300 --speed-limit 1024 --speed-time 30 --retry 3 --max-filesize "$max" -o "$out" "$url"; then
+  if ! auth_release_curl "$url" --max-time 300 --max-filesize "$max" -o "$out"; then
     rm -f "$out"
     return 1
   fi
@@ -37,6 +52,11 @@ auth_release_get() {
     return 1
   fi
   chmod 0600 "$out"
+}
+
+# auth_release_is_tag NAME — NAME is a release tag, vYYYY.MM.DD.N.
+auth_release_is_tag() {
+  [[ "$1" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]]
 }
 
 # auth_release_arch — this box's release architecture (amd64|arm64), or fail.
@@ -56,12 +76,18 @@ auth_release_base_url() {
 # uploaded before the release object is published, so this never names a
 # release that is still building).
 auth_release_latest_tag() {
-  local json tag
-  json="$(curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 --max-filesize "$AUTH_RELEASE_MAX_META" -H 'Accept: application/vnd.github+json' \
-    "${AUTH_RELEASE_LATEST_URL:-https://api.github.com/repos/${AUTH_RELEASE_REPO}/releases/latest}")" || return 1
-  # Pretty-printed or compact JSON alike (no jq dependency for bootstrap).
-  tag="$(printf '%s' "$json" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')"
-  [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || { echo "unexpected latest release tag: ${tag:-none}" >&2; return 1; }
+  local url json tag token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  local args=(--max-time 30 --max-filesize "$AUTH_RELEASE_MAX_META" -H 'Accept: application/vnd.github+json')
+  url="${AUTH_RELEASE_LATEST_URL:-https://api.github.com/repos/${AUTH_RELEASE_REPO}/releases/latest}"
+  if [[ -n "$token" && "$url" == https://api.github.com/* ]]; then
+    [[ "$token" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "GITHUB_TOKEN/GH_TOKEN is not a GitHub token (unexpected characters)" >&2; return 1; }
+    json="$(auth_release_curl "$url" "${args[@]}" -H @- <<<"Authorization: Bearer ${token}")" || return 1
+  else
+    json="$(auth_release_curl "$url" "${args[@]}")" || return 1
+  fi
+  # Pretty-printed or compact JSON alike (no jq on the box).
+  tag="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$json" | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')" || true
+  auth_release_is_tag "$tag" || { echo "unexpected latest release tag: ${tag:-none}" >&2; return 1; }
   printf '%s' "$tag"
 }
 
@@ -94,12 +120,12 @@ auth_release_private_dir() {
   done
 }
 
-# auth_release_cosign REPO_ROOT CACHE_DIR — print the path of the pinned
-# cosign, downloading it when the cached copy is absent or not the pinned
-# bytes. The digest in scripts/cosign.lock is checked on every call.
+# auth_release_cosign CACHE_DIR — print the path of the pinned cosign,
+# downloading it when the cached copy is absent or not the pinned bytes. The
+# digest in cosign.lock (beside lib/) is checked on every call.
 auth_release_cosign() {
-  local root="$1" cache="$2" lock arch ver want path tmp
-  lock="${AUTH_COSIGN_LOCK:-$root/scripts/cosign.lock}"
+  local cache="$1" lock arch ver want path tmp
+  lock="${AUTH_COSIGN_LOCK:-$(dirname -- "${BASH_SOURCE[0]:-}")/../cosign.lock}"
   [[ -r "$lock" ]] || { echo "missing $lock" >&2; return 1; }
   arch="$(auth_release_arch)" || return 1
   ver="$(awk '$1=="version"{print $2}' "$lock")"
@@ -148,167 +174,133 @@ auth_release_older() {
 # auth_release_get_or_cached URL CACHE_FILE OUT MAX — fetch URL via
 # auth_release_get; if the remote asset is unavailable (e.g. a release older
 # than GitHub's 20-release retention window) and CACHE_FILE exists in the local
-# private release cache, copy it to OUT (0600) so the caller can run full
-# Sigstore and SHA-256 verification on it.
+# private release cache, copy it to OUT (0600). AUTH_RELEASE_PREFER_CACHE=1
+# (install.sh, for the bootstrap it starts) looks in the cache first. The
+# caller runs the full Sigstore and SHA-256 verification either way.
 auth_release_get_or_cached() {
   local url="$1" cached="$2" out="$3" max="$4"
-  if auth_release_get "$url" "$out" "$max"; then
+  if [[ "${AUTH_RELEASE_PREFER_CACHE:-0}" == 1 ]] && auth_release_from_cache "$cached" "$out" "$max"; then
     return 0
   fi
-  if [[ -f "$cached" && ! -L "$cached" ]] && auth_release_private_dir "$(dirname "$cached")" 2>/dev/null; then
-    if [[ "$(stat -c %s "$cached" 2>/dev/null || echo 0)" -le "$max" ]]; then
-      cp -f --no-preserve=ownership "$cached" "$out" && chmod 0600 "$out" && return 0
-    fi
-  fi
+  auth_release_get "$url" "$out" "$max" || auth_release_from_cache "$cached" "$out" "$max"
+}
+
+auth_release_from_cache() {
+  local cached="$1" out="$2" max="$3"
+  [[ -f "$cached" && ! -L "$cached" ]] || return 1
+  auth_release_private_dir "$(dirname "$cached")" 2>/dev/null || return 1
+  [[ "$(stat -c %s "$cached" 2>/dev/null || echo 0)" -le "$max" ]] || return 1
+  if cp -f --no-preserve=ownership "$cached" "$out" && chmod 0600 "$out"; then return 0; fi
   rm -f "$out"
   return 1
 }
 
-# auth_release_verify_manifest ROOT TAG COMMIT CACHE — fetch TAG's
-# SHA256SUMS (+ signature) and release.json into a private temp dir and
-# require: the signature by the release identity, release.json matching the
-# signed sums, naming TAG, and naming COMMIT — the commit the tag resolves to
-# in the local checkout. Run BEFORE the checkout is moved to the tag, so no
-# code from a tag that was moved (or forged locally) runs unverified.
-auth_release_verify_manifest() {
-  local root="$1" tag="$2" commit="$3" cache="$4" tmp cosign base name want got rc=0
-  [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || { echo "not a release tag: $tag" >&2; return 1; }
-  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "not a commit: $commit" >&2; return 1; }
-  cosign="$(auth_release_cosign "$root" "$cache")" || return 1
-  tmp="$(mktemp -d "$cache/.verify.XXXXXX")" || return 1
-  chmod 0700 "$tmp" || { rm -rf "$tmp"; return 1; }
-  auth_release_private_dir "$tmp" || { rm -rf "$tmp"; return 1; }
-  base="$(auth_release_base_url)/${tag}"
-  for name in SHA256SUMS SHA256SUMS.sigstore.json release.json; do
-    auth_release_get_or_cached "$base/$name" "$cache/releases/$tag/$name" "$tmp/$name" "$AUTH_RELEASE_MAX_META" \
-      || { echo "could not download ${name} for ${tag}" >&2; rc=1; break; }
-  done
-  if [[ "$rc" == 0 ]]; then
-    auth_release_verify_blob "$cosign" "$tmp/SHA256SUMS" || rc=1
-  fi
-  if [[ "$rc" == 0 ]]; then
-    want="$(awk '$2=="release.json" || $2=="*release.json" {print $1}' "$tmp/SHA256SUMS")"
-    got="$(sha256sum "$tmp/release.json" | awk '{print $1}')"
-    [[ ${#want} -eq 64 && "$want" == "$got" ]] || { echo "release.json does not match the signed SHA256SUMS — refusing it" >&2; rc=1; }
-  fi
-  if [[ "$rc" == 0 ]]; then
-    grep -Eq "\"tag\"[[:space:]]*:[[:space:]]*\"${tag//./\\.}\"" "$tmp/release.json" \
-      || { echo "release.json does not name ${tag} — refusing a release served under another tag" >&2; rc=1; }
-  fi
-  if [[ "$rc" == 0 ]]; then
-    grep -Eq "\"commit\"[[:space:]]*:[[:space:]]*\"${commit}\"" "$tmp/release.json" \
-      || { echo "the signed release.json does not name commit ${commit} for ${tag} — the tag in this checkout was moved; refusing it" >&2; rc=1; }
-  fi
+# auth_release_json_field FILE KEY — a top-level string of release.json.
+auth_release_json_field() {
+  sed -nE "s/^[[:space:]]*\"$2\"[[:space:]]*:[[:space:]]*\"([^\"]*)\",?[[:space:]]*\$/\1/p" "$1" 2>/dev/null | head -n1
+}
+
+# auth_release_json_sha FILE ASSET — the sha256 release.json records for ASSET.
+auth_release_json_sha() {
+  tr -d '[:space:]' <"$1" 2>/dev/null | grep -oE "\"$2\":\{\"sha256\":\"[0-9a-f]{64}\"" | head -n1 | grep -oE '[0-9a-f]{64}' || true
+}
+
+# auth_release_sum FILE NAME — the sha256 SHA256SUMS records for NAME.
+auth_release_sum() {
+  awk -v n="$2" '$2==n || $2=="*"n {print $1; exit}' "$1"
+}
+
+# auth_release_fetch TAG DIR CACHE — download and verify TAG's binaries
+# (auth-server and auth-admin) for this box; copy the verified files into DIR
+# (a private 0700 dir, see auth_release_private_dir) with the binaries
+# installed at DIR/bin/auth-server and DIR/bin/auth-admin and the signed
+# release.json at DIR/release.json. Everything is downloaded and checked in a
+# fresh private temp dir first; only bytes that passed are copied out, and DIR
+# is checked before and after.
+auth_release_fetch() {
+  local tag="$1" dir="$2" cache="$3" tmp rc=0
+  auth_release_is_tag "$tag" || { echo "not a release tag: $tag" >&2; return 1; }
+  install -d -m 0700 "$dir" "$cache" && chmod 0700 "$dir" "$cache" || return 1
+  auth_release_private_dir "$dir" && auth_release_private_dir "$cache" || return 1
+  tmp="$(mktemp -d "$cache/.fetch.XXXXXX")" || return 1
+  auth_release_fetch_into "$tag" "$dir" "$cache" "$tmp" || rc=1
   rm -rf "$tmp"
   return "$rc"
 }
 
-# auth_release_fetch ROOT TAG DIR CACHE [COMMIT] — download and verify TAG's
-# binaries (auth-server and auth-admin) for this box; copy the verified files
-# into DIR (a private 0700 dir, see auth_release_private_dir) with the binaries
-# installed at DIR/bin/auth-server and DIR/bin/auth-admin, and print DIR/bin.
-# Everything is downloaded and checked in a fresh private temp dir first; only
-# bytes that passed are copied out, and DIR is checked before and after.
-auth_release_fetch() {
-  local root="$1" tag="$2" dir="$3" cache="$4" commit="${5:-}" arch cosign base name bin asset want got _max tmp rc=0
-  [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*$ ]] || { echo "not a release tag: $tag" >&2; return 1; }
+# auth_release_fetch_into TAG DIR CACHE TMP — auth_release_fetch's body, so
+# that every failure can simply return.
+auth_release_fetch_into() {
+  local tag="$1" dir="$2" cache="$3" tmp="$4" arch cosign base name bin asset want
+  local meta=(SHA256SUMS SHA256SUMS.sigstore.json release.json) assets=()
   arch="$(auth_release_arch)" || return 1
-  cosign="$(auth_release_cosign "$root" "$cache")" || return 1
+  cosign="$(auth_release_cosign "$cache")" || return 1
   base="$(auth_release_base_url)/${tag}"
-  install -d -m 0700 "$dir" || return 1
-  chmod 0700 "$dir" || return 1
-  auth_release_private_dir "$dir" || return 1
-  tmp="$(mktemp -d "$cache/.fetch.XXXXXX")" || return 1
-  chmod 0700 "$tmp" || { rm -rf "$tmp"; return 1; }
-  auth_release_private_dir "$tmp" || { rm -rf "$tmp"; return 1; }
-  for name in \
-    SHA256SUMS SHA256SUMS.sigstore.json release.json \
-    "auth-server-linux-${arch}" "auth-server-linux-${arch}.sigstore.json" \
-    "auth-admin-linux-${arch}" "auth-admin-linux-${arch}.sigstore.json"; do
-    _max="$AUTH_RELEASE_MAX_META"
-    case "$name" in
-      "auth-server-linux-${arch}"|"auth-admin-linux-${arch}") _max="$AUTH_RELEASE_MAX_BINARY" ;;
-    esac
-    if ! auth_release_get_or_cached "$base/$name" "$cache/releases/$tag/$name" "$tmp/$name" "$_max"; then
-      echo "could not download ${name} for ${tag}" >&2
-      rc=1; break
+
+  # The signed metadata first; the binaries only once it has been verified.
+  for name in "${meta[@]}"; do
+    auth_release_get_or_cached "$base/$name" "$cache/releases/$tag/$name" "$tmp/$name" "$AUTH_RELEASE_MAX_META" \
+      || { echo "could not download ${name} for ${tag}" >&2; return 1; }
+  done
+  auth_release_verify_blob "$cosign" "$tmp/SHA256SUMS" || return 1
+  auth_release_matches "$tmp/release.json" "$(auth_release_sum "$tmp/SHA256SUMS" release.json)" || return 1
+  [[ "$(auth_release_json_field "$tmp/release.json" tag)" == "$tag" ]] \
+    || { echo "release.json does not name ${tag} — refusing a release served under another tag" >&2; return 1; }
+
+  for bin in auth-server auth-admin; do
+    asset="${bin}-linux-${arch}"
+    assets+=("$asset" "${asset}.sigstore.json")
+    want="$(auth_release_sum "$tmp/SHA256SUMS" "$asset")"
+    [[ ${#want} -eq 64 && "$want" == "$(auth_release_json_sha "$tmp/release.json" "$asset")" ]] \
+      || { echo "SHA256SUMS and release.json do not agree on ${asset} — refusing it" >&2; return 1; }
+    if ! auth_release_get_or_cached "$base/$asset" "$cache/releases/$tag/$asset" "$tmp/$asset" "$AUTH_RELEASE_MAX_BINARY" \
+      || ! auth_release_get_or_cached "$base/$asset.sigstore.json" "$cache/releases/$tag/$asset.sigstore.json" "$tmp/$asset.sigstore.json" "$AUTH_RELEASE_MAX_META"; then
+      echo "could not download ${asset} and its signature for ${tag}" >&2
+      return 1
+    fi
+    auth_release_matches "$tmp/$asset" "$want" || return 1
+    auth_release_verify_blob "$cosign" "$tmp/$asset" || return 1
+  done
+
+  # Copy the verified bytes into the private staging dir, then re-hash the
+  # copies: what callers run and install is exactly what was verified.
+  install -d -m 0700 "$dir/bin" || return 1
+  cp -f --no-preserve=ownership "$tmp/release.json" "$dir/release.json" && chmod 0600 "$dir/release.json" || return 1
+  auth_release_matches "$dir/release.json" "$(auth_release_sum "$tmp/SHA256SUMS" release.json)" || return 1
+  for bin in auth-server auth-admin; do
+    cp -f --no-preserve=ownership "$tmp/${bin}-linux-${arch}" "$dir/bin/$bin" || return 1
+    if ! auth_release_matches "$dir/bin/$bin" "$(auth_release_sum "$tmp/SHA256SUMS" "${bin}-linux-${arch}")" \
+      || ! chmod 0755 "$dir/bin/$bin"; then
+      rm -f "$dir/bin/auth-server" "$dir/bin/auth-admin"
+      return 1
     fi
   done
-  [[ "$rc" == 0 ]] && { auth_release_verify_blob "$cosign" "$tmp/SHA256SUMS" || rc=1; }
-  if [[ "$rc" == 0 ]]; then
-    for name in "auth-server-linux-${arch}" "auth-admin-linux-${arch}" release.json; do
-      want="$(awk -v n="$name" '$2==n || $2=="*"n {print $1}' "$tmp/SHA256SUMS")"
-      got="$(sha256sum "$tmp/$name" | awk '{print $1}')"
-      if [[ ${#want} -ne 64 || "$want" != "$got" ]]; then
-        echo "${name} does not match the signed SHA256SUMS — refusing it" >&2
-        rc=1; break
-      fi
-    done
-  fi
-  if [[ "$rc" == 0 ]]; then
-    grep -Eq "\"tag\"[[:space:]]*:[[:space:]]*\"${tag//./\\.}\"" "$tmp/release.json" \
-      || { echo "release.json does not name ${tag} — refusing a release served under another tag" >&2; rc=1; }
-  fi
-  if [[ "$rc" == 0 && -n "$commit" ]]; then
-    grep -Eq "\"commit\"[[:space:]]*:[[:space:]]*\"${commit}\"" "$tmp/release.json" \
-      || { echo "the signed release.json does not name commit ${commit} for ${tag} — refusing it" >&2; rc=1; }
-  fi
-  if [[ "$rc" == 0 ]]; then
-    for bin in auth-server auth-admin; do
-      auth_release_verify_blob "$cosign" "$tmp/${bin}-linux-${arch}" || { rc=1; break; }
-    done
-  fi
-  if [[ "$rc" == 0 ]]; then
-    install -d -m 0700 "$dir/bin" || rc=1
-  fi
-  if [[ "$rc" == 0 ]]; then
-    # Copy the verified bytes into the private staging dir, then re-hash the
-    # copies: what callers run and install is exactly what was verified.
-    for name in SHA256SUMS SHA256SUMS.sigstore.json release.json \
-      "auth-server-linux-${arch}.sigstore.json" "auth-admin-linux-${arch}.sigstore.json"; do
-      if ! cp -f --no-preserve=ownership "$tmp/$name" "$dir/$name" || ! chmod 0600 "$dir/$name"; then
-        rc=1; break
-      fi
-    done
-    if [[ "$rc" == 0 ]]; then
-      for bin in auth-server auth-admin; do
-        asset="${bin}-linux-${arch}"
-        if ! cp -f --no-preserve=ownership "$tmp/$asset" "$dir/bin/$bin" || ! chmod 0755 "$dir/bin/$bin"; then
-          rc=1; break
-        fi
-        want="$(awk -v n="$asset" '$2==n || $2=="*"n {print $1}' "$tmp/SHA256SUMS")"
-        [[ "$(sha256sum "$dir/bin/$bin" | awk '{print $1}')" == "$want" ]] || { rc=1; break; }
-      done
-    fi
-    if [[ "$rc" == 0 ]]; then
-      auth_release_private_dir "$dir" || rc=1
-    fi
-    if [[ "$rc" == 0 ]]; then
-      # Retain the verified release bundle locally under $cache/releases/$tag
-      # (keeping the newest 5 cached tags on this host) so `auth rebuild` and
-      # rolling back to the box's previous release work even after GitHub
-      # prunes older releases beyond RETAIN=20.
-      if install -d -m 0700 "$cache/releases/$tag" && chmod 0700 "$cache/releases" "$cache/releases/$tag" 2>/dev/null; then
-        for name in SHA256SUMS SHA256SUMS.sigstore.json release.json \
-          "auth-server-linux-${arch}" "auth-server-linux-${arch}.sigstore.json" \
-          "auth-admin-linux-${arch}" "auth-admin-linux-${arch}.sigstore.json"; do
-          cp -f --no-preserve=ownership "$tmp/$name" "$cache/releases/$tag/$name" 2>/dev/null || true
-          chmod 0600 "$cache/releases/$tag/$name" 2>/dev/null || true
-        done
-        local _old_tag
-        while IFS= read -r _old_tag; do
-          [[ -n "$_old_tag" && "$_old_tag" != "$tag" ]] || continue
-          rm -rf "${cache}/releases/${_old_tag}" 2>/dev/null || true
-        done < <(
-          for _d in "$cache/releases"/v*; do
-            [[ -d "$_d" ]] || continue
-            basename "$_d"
-          done | sort -t. -k1.2,1n -k2,2n -k3,3n -k4,4n | head -n -5
-        )
-      fi
-    fi
-  fi
-  rm -rf "$tmp"
-  [[ "$rc" == 0 ]] || return 1
-  printf '%s' "$dir/bin"
+  auth_release_private_dir "$dir" || return 1
+  auth_release_retain "$tag" "$cache" "$tmp" "${meta[@]}" "${assets[@]}" || true
+}
+
+# auth_release_matches FILE SHA256 — FILE has exactly that digest.
+auth_release_matches() {
+  [[ ${#2} -eq 64 && "$(sha256sum "$1" | awk '{print $1}')" == "$2" ]] \
+    || { echo "${1##*/} does not match the signed SHA256SUMS — refusing it" >&2; return 1; }
+}
+
+# auth_release_retain TAG CACHE FROM NAME... — keep the verified release under
+# CACHE/releases/TAG, and only the newest 5 there, so that rolling back to the
+# box's previous release works after GitHub prunes it (RETAIN=20).
+auth_release_retain() {
+  local tag="$1" cache="$2" from="$3" name old
+  shift 3
+  install -d -m 0700 "$cache/releases" "$cache/releases/$tag" || return 1
+  for name in "$@"; do
+    cp -f --no-preserve=ownership "$from/$name" "$cache/releases/$tag/$name" \
+      && chmod 0600 "$cache/releases/$tag/$name" || return 1
+  done
+  while IFS= read -r old; do
+    [[ -z "$old" || "$old" == "$tag" ]] || rm -rf "${cache:?}/releases/${old}"
+  done < <(
+    for name in "$cache/releases"/v*; do
+      [[ ! -d "$name" ]] || basename "$name"
+    done | sort -t. -k1.2,1n -k2,2n -k3,3n -k4,4n | head -n -5
+  )
 }

@@ -4,10 +4,11 @@
 # Thin dispatcher that forwards to:
 #   - auth-admin for `auth domain ...` and `auth user ...`
 #   - systemctl  for `auth start|stop|restart|status|logs`
-#   - scripts/   for `auth update`, `auth env`, `auth backup`
+#   - /usr/local/lib/auth/ for `auth update`, `auth bootstrap`, `auth doctor`
 #
-# Installed by scripts/bootstrap.sh. This file is source, not the
-# final path.
+# bootstrap.sh and update.sh install it, together with /usr/local/lib/auth,
+# from the signed release's auth-admin. This file is source, not the final
+# path.
 
 set -euo pipefail
 
@@ -23,6 +24,22 @@ else
 fi
 ADMIN_BIN="$APP_DIR/bin/auth-admin"
 ENV_LOCAL="$APP_DIR/.env.local"
+
+# The operator scripts, installed beside this command: <prefix>/bin/auth and
+# <prefix>/lib/auth.
+SELF_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+LIB_DIR="$(dirname -- "$SELF_DIR")/lib/auth"
+[[ -d "$LIB_DIR" ]] || LIB_DIR=/usr/local/lib/auth
+# Where a box from before binary-only installs kept its source checkout. Read
+# only while LIB_DIR lacks the script, for that box's one-time upgrade.
+LEGACY_SCRIPTS=/opt/auth-src/scripts
+
+no_source_build() {
+  echo "$1 is gone: Auth installs signed CI releases only and never builds on the box." >&2
+  echo "  Newest release:  sudo auth update" >&2
+  echo "  Another release: sudo auth update --tag vYYYY.MM.DD.N [--allow-downgrade]" >&2
+  exit 1
+}
 
 # run_admin SUBCOMMAND ARGS... runs auth-admin as the service user with the
 # settings it needs from .env.local in its environment. Root reads the file
@@ -106,12 +123,10 @@ else
   c_reset='' c_dim='' c_bold='' c_cyan='' c_red='' c_green='' c_yellow=''
 fi
 
-# Loaded only for commands that need it. `auth doctor` runs as root and must
-# not source the service tree: that tree is writable by the service user.
 load_env_helpers() {
   # shellcheck source=/dev/null
-  if [[ -f "$APP_DIR/scripts/lib/envfile.sh" ]]; then
-    . "$APP_DIR/scripts/lib/envfile.sh"
+  if script_root_owned "$LIB_DIR/lib/envfile.sh"; then
+    . "$LIB_DIR/lib/envfile.sh"
   else
     env_show_redacted() {
       awk '
@@ -131,6 +146,23 @@ script_root_owned() {
   owner="$(stat -c '%U' "$p" 2>/dev/null || echo "")"
   mode="$(stat -c '%a' "$p" 2>/dev/null || echo 666)"
   [[ "$owner" == root && $((8#$mode & 022)) -eq 0 ]]
+}
+
+# operator_script NAME prints the path of an operator script root may run.
+operator_script() {
+  local p="$LIB_DIR/$1"
+  if [[ ! -e "$p" && ! -L "$p" ]]; then
+    p="$LEGACY_SCRIPTS/$1"
+    if [[ ! -e "$p" ]]; then
+      echo "$LIB_DIR/$1 is not installed. Reinstall auth's operator files: https://github.com/ElcanoTek/auth/blob/main/docs/DEPLOY.md#upgrading" >&2
+      return 1
+    fi
+  fi
+  if ! script_root_owned "$p"; then
+    echo "refusing to run $p as root: it must be a regular file only root can write" >&2
+    return 1
+  fi
+  printf '%s' "$p"
 }
 
 env_cmd() {
@@ -160,7 +192,7 @@ SUBCOMMANDS
 NOTES
   • $ENV_LOCAL is the per-operator override file (gitignored).
     auth-server re-reads it on restart, so 'auth restart' after editing.
-  • See $APP_DIR/.env.local.example for the catalog of supported keys.
+  • See $LIB_DIR/env.local.example for the catalog of supported keys.
 EOF
 }
 
@@ -255,11 +287,11 @@ _env_check() {
   mode="$(stat -c '%a' "$ENV_LOCAL" 2>/dev/null || echo "")"
   # Root writes the file and the service reads it: root:auth 0640. A file
   # still owned by the service user is the pre-2026-09 layout; the next
-  # `sudo auth rebuild` migrates it.
+  # `sudo auth update` migrates it.
   if [[ "$owner" == "root:$app_user" ]]; then
     printf '  %s✓%s owned by %s\n' "$c_green" "$c_reset" "$owner"
   elif [[ "$owner" == "$app_user:$app_user" ]]; then
-    printf '  %s!%s owned by %s (previous layout; expected root:%s — run %ssudo auth rebuild%s to migrate)\n' \
+    printf '  %s!%s owned by %s (previous layout; expected root:%s — run %ssudo auth update%s to migrate)\n' \
       "$c_yellow" "$c_reset" "$owner" "$app_user" "$c_bold" "$c_reset"
     warn=1
   else
@@ -313,22 +345,19 @@ _env_check() {
     warn=1
   fi
 
-  # The whole install layout, when the library is present and root's own
-  # (a tree from the previous layout is not sourced; the migration in
-  # docs/DEPLOY.md installs it root-owned).
-  local lib="$APP_DIR/scripts/lib/layout.sh" libstat
-  libstat="$(stat -c '%U %a' "$lib" 2>/dev/null || echo "")"
-  if [[ -f "$lib" && ! -L "$lib" && "${libstat% *}" == "root" && "$(( 8#${libstat#* } & 8#022 ))" -eq 0 ]]; then
+  # The whole install layout, when the library is present and root's own.
+  local lib="$LIB_DIR/lib/layout.sh"
+  if script_root_owned "$lib"; then
     local data_dir="${AUTH_DATA_DIR:-$APP_DIR/data}"
-    if APP_DIR="$APP_DIR" APP_USER="$app_user" DATA_DIR="$data_dir" ENV_FILE="$ENV_LOCAL" \
+    if APP_DIR="$APP_DIR" APP_USER="$app_user" DATA_DIR="$data_dir" ENV_FILE="$ENV_LOCAL" CLI_BIN="$SELF_DIR/auth" \
          bash -c '. "$1" && layout_check' _ "$lib" 2>&1 | sed 's/^/       /'; then
       printf '  %s✓%s install layout: root owns the tree, %s owns %s\n' "$c_green" "$c_reset" "$app_user" "$data_dir"
     else
-      printf '  %s✗%s install layout differs from docs/DEPLOY.md (see above); run the migration in docs/DEPLOY.md\n' "$c_red" "$c_reset"
+      printf '  %s✗%s install layout differs from docs/DEPLOY.md (see above); sudo auth update puts it right\n' "$c_red" "$c_reset"
       fail=1
     fi
   else
-    printf '  %s!%s install layout not checked: %s is missing or not root-owned (previous layout; see the migration in docs/DEPLOY.md)\n' "$c_yellow" "$c_reset" "$lib"
+    printf '  %s!%s install layout not checked: %s is missing or not root-owned; sudo auth update installs it\n' "$c_yellow" "$c_reset" "$lib"
     warn=1
   fi
 
@@ -363,25 +392,34 @@ case "$cmd" in
     run_admin "$cmd" "$@"
     ;;
   update)
+    [[ "${AUTH_FROM_SOURCE:-0}" != "1" ]] || no_source_build AUTH_FROM_SOURCE
+    [[ "${AUTH_UPDATE_NO_PULL:-0}" != "1" ]] || no_source_build AUTH_UPDATE_NO_PULL
+    script="$(operator_script update.sh)" || exit 1
     # sudo starts with a clean environment on the supported hosts, so forward
     # the documented control flags explicitly. Never preserve the caller's
     # environment wholesale: this wrapper crosses a privilege boundary.
     update_env=()
-    [[ "${AUTH_UPDATE_NO_PULL:-0}" == "1" ]] && update_env+=(AUTH_UPDATE_NO_PULL=1)
     [[ "${AUTH_UPDATE_YES:-0}" == "1" ]] && update_env+=(AUTH_UPDATE_YES=1)
-    [[ "${AUTH_FROM_SOURCE:-0}" == "1" ]] && update_env+=(AUTH_FROM_SOURCE=1)
     [[ -n "${AUTH_UPDATE_TAG:-}" ]] && update_env+=("AUTH_UPDATE_TAG=${AUTH_UPDATE_TAG}")
     [[ "${AUTH_UPDATE_ALLOW_DOWNGRADE:-0}" == "1" ]] && update_env+=(AUTH_UPDATE_ALLOW_DOWNGRADE=1)
+    # A GitHub token is passed by name: its value must not be in an argument.
+    sudo_args=()
+    [[ -n "${GITHUB_TOKEN:-}" ]] && sudo_args+=(--preserve-env=GITHUB_TOKEN)
+    [[ -n "${GH_TOKEN:-}" ]] && sudo_args+=(--preserve-env=GH_TOKEN)
     if [[ "${#update_env[@]}" -gt 0 ]]; then
-      exec sudo env "${update_env[@]}" bash "$APP_DIR/scripts/update.sh" "$@"
+      exec sudo "${sudo_args[@]}" env "${update_env[@]}" bash "$script" "$@"
     fi
-    exec sudo bash "$APP_DIR/scripts/update.sh" "$@"
+    exec sudo "${sudo_args[@]}" bash "$script" "$@"
     ;;
   rebuild)
-    # Reinstall (or rebuild with --from-source) and restart whatever is checked out, without git fetch.
-    rebuild_env=(AUTH_UPDATE_NO_PULL=1 AUTH_UPDATE_YES=1)
-    [[ "${AUTH_FROM_SOURCE:-0}" == "1" ]] && rebuild_env+=(AUTH_FROM_SOURCE=1)
-    exec sudo env "${rebuild_env[@]}" bash "$APP_DIR/scripts/update.sh" "$@"
+    no_source_build "auth rebuild"
+    ;;
+  bootstrap)
+    # Root from the start: sudo would drop the AUTH_BOOTSTRAP_* answers, and
+    # forwarding them would put secrets in an argument list.
+    [[ $EUID -eq 0 ]] || { echo "run as root: sudo auth bootstrap" >&2; exit 1; }
+    script="$(operator_script bootstrap.sh)" || exit 1
+    exec bash "$script" "$@"
     ;;
   start)
     exec sudo systemctl start auth.target
@@ -423,20 +461,12 @@ case "$cmd" in
     ;;
   doctor)
     # .env.local is root:auth 0640, so the check re-execs through sudo. The
-    # script it execs is the root-owned copy, never the service-writable tree,
-    # including --help. The copy is installed next to this CLI.
-    self="${BASH_SOURCE[0]}"
-    case "$self" in
-      /*) ;;
-      *) self="$PWD/$self" ;;
-    esac
-    prefix="$(dirname -- "$(dirname -- "$self")")"
-    repo_doctor="$APP_DIR/scripts/doctor.sh"
-    if [[ ! -f "$repo_doctor" ]]; then
-      repo_doctor="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/doctor.sh"
-    fi
+    # script it execs is a root-owned copy, never one others can write,
+    # including --help. repo_doctor is this command's own checkout, when a
+    # developer runs it from one.
+    repo_doctor="$(dirname -- "$SELF_DIR")/scripts/doctor.sh"
     doctor_sh=""
-    for candidate in "$prefix/lib/auth/doctor.sh" /usr/local/lib/auth/doctor.sh "$repo_doctor"; do
+    for candidate in "$LIB_DIR/doctor.sh" "$LEGACY_SCRIPTS/doctor.sh" "$repo_doctor"; do
       if script_root_owned "$candidate" && script_root_owned "$(dirname -- "$candidate")/lib/envfile.sh"; then
         doctor_sh="$candidate"
         break
@@ -458,7 +488,7 @@ auth doctor — read-only box diagnosis (safe repairs only with --repair)
   sudo auth doctor --repair
                          fix env mode and start an inactive unit
 
-Help from the CLI; the checkout script was not executed.
+Help from the CLI; the script was not executed.
 EOF
       exit 0
     fi
@@ -529,10 +559,12 @@ CRYPTO
                                     stored, no accounts yet); bootstrap uses it
 
 UPDATES
-  auth update                       git pull + rebuild + restart
-                                    (set AUTH_UPDATE_YES=1 to skip the prompt)
-  auth rebuild                      rebuild + restart current checkout
-                                    (skip fetch — useful after manual rollback)
+  auth update                       install the newest signed release + restart
+                                    (rolls back by itself if it is unhealthy;
+                                    set AUTH_UPDATE_YES=1 to skip the prompt)
+  auth update --tag <vYYYY.MM.DD.N> [--allow-downgrade]
+                                    install that release instead (roll back)
+  sudo auth bootstrap               re-run the installer to change the setup
 
 SERVICE CONTROL
   auth start | stop | restart       control the systemd unit
@@ -547,7 +579,7 @@ CONFIG
 
 DIAGNOSIS
   auth doctor [--check] [--json]    read-only box check (unit, env, /healthz,
-                                    TLS, SQLite, disk, updates, git)
+                                    TLS, SQLite, disk, release, updates)
   sudo auth doctor --repair         fix .env.local mode/owner, data-dir mode,
                                     and start an inactive auth-server
 
