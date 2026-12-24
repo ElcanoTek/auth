@@ -49,9 +49,20 @@ auth.example.com {
 		?Referrer-Policy "strict-origin-when-cross-origin"
 	}
 
+	# Never write one-time tokens, OAuth authorization codes, state/nonce,
+	# or redirect targets into Caddy's access log. Caddy already redacts
+	# Cookie, Set-Cookie and Authorization; drop query strings, Referer,
+	# and Location here too.
 	log {
 		output stdout
-		format console
+		format filter {
+			wrap console
+			fields {
+				request>uri regexp "[?].*" "?redacted"
+				request>headers>Referer delete
+				resp_headers>Location delete
+			}
+		}
 	}
 }
 
