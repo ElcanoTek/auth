@@ -319,10 +319,15 @@ layout_deployed_tag() {
   if auth_release_is_tag "$tag"; then printf '%s' "$tag"; fi
 }
 
-# layout_binaries_intact: both installed binaries are the ones the installed
-# release.json names.
+# layout_binaries_intact: both installed binaries and the release manifest are
+# real, root-owned, non-group/world-writable paths (not a legacy service-owned
+# tree) and both binaries match the digests recorded in release.json.
 layout_binaries_intact() {
   local arch bin want
+  layout_require_real "$APP_DIR" "$APP_DIR/bin" "$APP_DIR/release.json" "$APP_DIR/bin/auth-server" "$APP_DIR/bin/auth-admin" >/dev/null 2>&1 || return 1
+  layout_require_trusted_path "$APP_DIR/release.json" >/dev/null 2>&1 || return 1
+  layout_require_trusted_path "$APP_DIR/bin/auth-server" >/dev/null 2>&1 || return 1
+  layout_require_trusted_path "$APP_DIR/bin/auth-admin" >/dev/null 2>&1 || return 1
   arch="$(auth_release_arch)" || return 1
   for bin in auth-server auth-admin; do
     want="$(auth_release_json_sha "$APP_DIR/release.json" "$bin-linux-$arch")"
