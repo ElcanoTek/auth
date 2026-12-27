@@ -50,11 +50,43 @@ func loadLanguageCatalogs() map[string]map[string]string {
 }
 
 func normalizeLanguage(raw string) string {
-	switch lang := strings.SplitN(strings.ToLower(strings.TrimSpace(raw)), "-", 2)[0]; lang {
-	case "en", "es", "pt", "de", "fr", "it", "hi", "bn", "uk", "zh", "ja", "ko", "ru", "ar", "he", "pl", "nl", "tr":
-		return lang
-	case "iw":
+	switch strings.SplitN(strings.ToLower(strings.TrimSpace(raw)), "-", 2)[0] {
+	case "en":
+		return "en"
+	case "es":
+		return "es"
+	case "pt":
+		return "pt"
+	case "de":
+		return "de"
+	case "fr":
+		return "fr"
+	case "it":
+		return "it"
+	case "hi":
+		return "hi"
+	case "bn":
+		return "bn"
+	case "uk":
+		return "uk"
+	case "zh":
+		return "zh"
+	case "ja":
+		return "ja"
+	case "ko":
+		return "ko"
+	case "ru":
+		return "ru"
+	case "ar":
+		return "ar"
+	case "he", "iw":
 		return "he"
+	case "pl":
+		return "pl"
+	case "nl":
+		return "nl"
+	case "tr":
+		return "tr"
 	default:
 		return ""
 	}
