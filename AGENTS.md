@@ -230,9 +230,12 @@ everywhere or not at all.
 
 Prefer the standard library or small owned code; add a dependency only when it
 clearly earns its place (cryptographic primitives and the SQLite driver do).
-Dependabot proposes updates daily, grouped, after a cooldown of 7 days (3 for
-patch releases); a human merges those routine refreshes once CI is green so
-drift stays small. Out-of-cycle manual bumps are merged only when the bump
+Dependabot proposes updates daily, grouped for minor+patch and separate for
+majors, after a cooldown of 7 days (3 for patch releases); Dependabot PRs
+(both routine minor+patch refreshes and major version bumps) are merged
+routinely once CI is green and Codex review is clean — either by a human or by
+the pre-authorized on-duty production-support sweep — so drift stays small.
+Out-of-cycle manual bumps are merged only when the bump
 earns it — a security fix whose code path we use, a security scanner update
 (such as CodeQL), or a specific commit we need. In-housed code is ours and is not tracked by
 Dependabot. For a CVE: check reachability with govulncheck first; if the
